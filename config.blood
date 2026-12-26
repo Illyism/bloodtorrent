@@ -74,7 +74,7 @@ pub fn Config.defaults() -> Config needs { std.sys.Env } {
         stream_tail_mib: 4u64,
         stream_readahead_mib: 32u64,
         stream_chunk_kib: 256u64,
-        stream_request_window: 32u64,
+        stream_request_window: 256u64,
         default_player: "auto",
         watch_dir: .None,
         catalog_max_gb: .None,
@@ -451,7 +451,7 @@ pub fn fields_json(home_dir: str) -> str {
     out.push_str("{\"apply\":\"live\",\"default\":4,\"key\":\"stream_tail_mib\",\"schema\":{\"description\":\"MiB fetched first from the end of a file being played.\",\"minimum\":0,\"type\":\"integer\"}},")
     out.push_str("{\"apply\":\"live\",\"default\":32,\"key\":\"stream_readahead_mib\",\"schema\":{\"description\":\"MiB kept ahead of playback.\",\"minimum\":0,\"type\":\"integer\"}},")
     out.push_str("{\"apply\":\"live\",\"default\":256,\"key\":\"stream_chunk_kib\",\"schema\":{\"description\":\"Size of one read while serving a stream.\",\"minimum\":0,\"type\":\"integer\"}},")
-    out.push_str("{\"apply\":\"live\",\"default\":32,\"key\":\"stream_request_window\",\"schema\":{\"description\":\"Requests per streaming peer.\",\"minimum\":0,\"type\":\"integer\"}},")
+    out.push_str("{\"apply\":\"live\",\"default\":256,\"key\":\"stream_request_window\",\"schema\":{\"description\":\"Requests per streaming peer.\",\"minimum\":0,\"type\":\"integer\"}},")
     out.push_str("{\"apply\":\"live\",\"default\":\"auto\",\"key\":\"default_player\",\"schema\":{\"description\":\"Player for stream and Open buttons.\",\"enum\":[\"auto\",\"iina\",\"vlc\",\"mpv\",\"browser\"],\"type\":\"string\"}},")
     out.push_str("{\"apply\":\"live\",\"default\":null,\"key\":\"watch_dir\",\"schema\":{\"description\":\"Watch directory for .torrent and .magnet files.\",\"type\":[\"string\",\"null\"]}},")
     out.push_str("{\"apply\":\"live\",\"default\":null,\"key\":\"catalog_max_gb\",\"schema\":{\"description\":\"Keep library below this many GB.\",\"minimum\":0,\"type\":[\"integer\",\"null\"]}}]")
