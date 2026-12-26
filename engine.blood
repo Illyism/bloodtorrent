@@ -208,6 +208,7 @@ pub struct Torrent {
     pub next_bulk_piece: u32
     pub active_in_flight: u32
     pub urgent_pieces: Vec<u32>
+    pub waited_pieces: Vec<u32> // what readers wait for, the latest last
     pub stream_cursor_piece: u32
     pub stream_file_first: u32
     pub stream_file_last: u32
@@ -750,6 +751,8 @@ priv fn alloc_peer_slot(mut r: Reactor) -> u64 {
 /// Pieces that are urgent at once, and how far from the reader one may be to stay so when the reader asks for another.
 priv const URGENT_MOST: u64 = 6u64
 priv const URGENT_NEAR: u32 = 4u32
+/// And so many when readers wait for more.
+priv const URGENT_WAITED: u64 = 12u64
 
 /// Blocks requested of one peer at once while a reader streams, at least. `stream_request_window` says how many at most.
 priv const STREAM_WINDOW_LEAST: u64 = 16u64
@@ -1335,6 +1338,8 @@ priv fn on_verify_done(
                 }
             }
             r.torrents[tidx].urgent_pieces = move keep_u
+            let arrived = done.piece
+            r.torrents[tidx].waited_pieces.retain({ p => p != arrived })
 
             let total_p = r.torrents[tidx].have_pieces.len().to_u32()
             if r.torrents[tidx].have_count == total_p {
@@ -2591,6 +2596,7 @@ priv fn handle_cmd(
                 next_bulk_piece: 0u32,
                 active_in_flight: 0u32,
                 urgent_pieces: [],
+                waited_pieces: [],
                 stream_cursor_piece: 0u32,
                 stream_file_first: 0u32,
                 stream_file_last: 0u32,
@@ -2665,6 +2671,7 @@ priv fn handle_cmd(
                 next_bulk_piece: 0u32,
                 active_in_flight: 0u32,
                 urgent_pieces: [],
+                waited_pieces: [],
                 stream_cursor_piece: 0u32,
                 stream_file_first: 0u32,
                 stream_file_last: 0u32,
@@ -2747,6 +2754,14 @@ priv fn handle_cmd(
                 for old in r.torrents[tidx].urgent_pieces.clone() {
                     let apart = if old > cursor_piece { old - cursor_piece } else { cursor_piece - old }
                     if ups.len() < URGENT_MOST && apart <= URGENT_NEAR && !r.torrents[tidx].have_pieces[old.to_u64()] && !ups.contains(old) { ups.push(old) }
+                }
+                // Neither does it take back what another reader still waits for, wherever that is: that reader would get nothing until its
+                // question times out, while everything after this one's place comes in. The latest to wait comes first.
+                let i = r.torrents[tidx].waited_pieces.len()
+                while i > 0u64 && ups.len() < URGENT_WAITED {
+                    i -= 1u64
+                    let waited = r.torrents[tidx].waited_pieces[i]
+                    if !r.torrents[tidx].have_pieces[waited.to_u64()] && !ups.contains(waited) { ups.push(waited) }
                 }
                 r.torrents[tidx].urgent_pieces = move ups
                 if added_new {
@@ -2907,6 +2922,16 @@ pub fn run_reactor_loop(
                         let _ = wake.try_send(true)
                         std.sync.Sink.release(move wake)
                     } else {
+                        // What a reader waits for is urgent from now on, also when another question came in between.
+                        if find_torrent_by_hash(r, w.info_hash) is .Some(tidx) {
+                            if w.piece.to_u64() < r.torrents[tidx].have_pieces.len() {
+                                r.torrents[tidx].waited_pieces.retain({ p => p != w.piece })
+                                r.torrents[tidx].waited_pieces.push(w.piece)
+                                if r.torrents[tidx].urgent_pieces.len() < URGENT_WAITED && !r.torrents[tidx].urgent_pieces.contains(w.piece) {
+                                    r.torrents[tidx].urgent_pieces.push(w.piece)
+                                }
+                            }
+                        }
                         waiters.push_linear(move w)
                     }
                 },
