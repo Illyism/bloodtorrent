@@ -63,8 +63,27 @@ pub struct LibraryItem {
     pub format_label: str
     pub file_count: u64
     pub total_bytes: u64
+    pub downloaded_bytes: u64
+    pub completed: bool
     pub dir: str
     pub main_file: str
+}
+
+pub struct CastSubItem {
+    pub id: u64
+    pub name: str
+    pub language: str
+}
+
+pub struct ThumbCacheEntry {
+    pub bucket: u64
+    pub rgba: Vec<u8>
+}
+
+pub struct ThumbReqState {
+    pub seq: u64
+    pub bucket: u64
+    pub title: str
 }
 
 pub struct CastSnap {
@@ -75,8 +94,12 @@ pub struct CastSnap {
     pub state: str
     pub current_time: f64
     pub duration: f64
+    pub hls_base: f64
+    pub hls_end: f64
+    pub streaming: bool
     pub sub_count: u64
     pub active_sub: u64
+    pub subtitles: Vec<CastSubItem>
 }
 
 pub struct CmdKEntry {
@@ -114,7 +137,8 @@ pub enum WorkerEvent {
     CastSync { snap: CastSnap, from_action: bool }
     LibrarySync { download_dir: str, items: Vec<LibraryItem> }
     TvsSync { devices: Vec<CastDeviceItem>, notify: bool }
-    PermissionsSync { local_net_denied: bool }
+    PermissionsSync { local_net_denied: bool, force: bool }
+    ThumbReady { title: str, bucket: u64, rgba: Vec<u8>, unbuffered: bool }
     ReadyToRelaunch
     ActionDone { msg: str, is_err: bool }
 }
@@ -123,6 +147,8 @@ pub struct AppState {
     pub sock_path: str
     pub daemon_online: bool
     pub local_net_denied: bool
+    pub perm_dismissed: bool
+    pub perm_deny_streak: u64
     pub perm_opened_settings: bool
     pub perm_denied_polls: u64
     pub drop_hovering: bool
@@ -138,6 +164,7 @@ pub struct AppState {
     pub active_tab: u8           // 0=Watch, 1=Library
     pub input_field: ui.TextField
     pub show_output_menu: bool
+    pub show_cc_menu: bool
     pub scanning_tvs: bool
     pub user_picked_output: bool
     pub target_ip: str           // empty = This Mac
@@ -157,11 +184,33 @@ pub struct AppState {
     pub cast_state: str
     pub cast_time: f64
     pub cast_duration: f64
+    pub cast_hls_base: f64
+    pub cast_hls_end: f64
+    pub cast_streaming: bool
     pub cast_sub_count: u64
     pub cast_active_sub: u64
+    pub cast_subtitles: Vec<CastSubItem>
     pub cast_optimistic_until_ns: u64
     pub pending_seek_secs: Option<f64>
     pub seek_settle_ticks: u64
+    pub scrub_hovering: bool
+    pub scrub_dragging: bool
+    pub scrub_pre_drag_secs: f64
+    pub scrub_hover_secs: f64
+    pub scrub_hover_ratio: f32
+    pub scrub_track_x: f32
+    pub scrub_track_y: f32
+    pub scrub_track_w: f32
+    pub thumb_img_id: ui.ImageId
+    pub thumb_rgba: Vec<u8>
+    pub thumb_dirty: bool
+    pub thumb_release_needed: bool
+    pub thumb_has_frame: bool
+    pub thumb_unbuffered: bool
+    pub thumb_shown_bucket: u64
+    pub thumb_req_bucket: u64
+    pub thumb_cache_title: str
+    pub thumb_cache: Vec<ThumbCacheEntry>
     pub busy_action: str
     pub confirm_remove: str
     pub toast_msg: str
@@ -176,6 +225,8 @@ pub enum Msg {
     SelectTab { tab: u8 }
     ToggleOutputMenu
     CloseOutputMenu
+    ToggleCcMenu
+    CloseCcMenu
     SelectMac
     SelectTv { ip: str, name: str, port: u64, busy: bool, status: str }
     ToggleAllowBusy
@@ -194,10 +245,17 @@ pub enum Msg {
     OpenDownloadsFolder
     CastControl { action: str, val: f64 }
     CastScrub { secs: f32 }
+    ScrubMove { secs: f64, ratio: f32, tx: f32, ty: f32, tw: f32 }
+    ScrubLeave
+    ScrubDown { secs: f64, ratio: f32, tx: f32, ty: f32, tw: f32 }
+    ScrubUp { secs: f64, ratio: f32 }
+    ScrubCancel
     CastTogglePlayPause
     CastSeekDelta { delta: f64 }
     CastSubtitleToggle
+    CastSubtitleSelect { track_id: u64 }
     OpenLocalNetSettings
+    DismissPermBanner
     RelaunchApp
     ToggleLoginItem
     ToggleCmdK
@@ -276,7 +334,8 @@ priv fn parse_cast_snap(body: str) -> CastSnap {
     if !active {
         return CastSnap {
             active: false, device: "", device_ip: "", title: "", state: "IDLE",
-            current_time: 0.0, duration: 0.0, sub_count: 0u64, active_sub: 0u64,
+            current_time: 0.0, duration: 0.0, hls_base: 0.0, hls_end: 0.0, streaming: false,
+            sub_count: 0u64, active_sub: 0u64, subtitles: [],
         }
     }
     let device = try { c.field("device")?.as_str()? } catch { _ => "" }
@@ -285,17 +344,27 @@ priv fn parse_cast_snap(body: str) -> CastSnap {
     let state = try { c.field("state")?.as_str()? } catch { _ => "" }
     let current_time = try { c.field("current_time")?.as_f64()? } catch { _ => 0.0 }
     let duration = try { c.field("duration")?.as_f64()? } catch { _ => 0.0 }
+    let hls_base = try { c.field("hls_base")?.as_f64()? } catch { _ => 0.0 }
+    let hls_end = try { c.field("hls_end")?.as_f64()? } catch { _ => duration }
+    let streaming = try { c.field("streaming")?.as_bool()? } catch { _ => false }
     let active_sub = try { c.field("active_subtitle")?.as_u64()? } catch { _ => 0u64 }
-    let sc: u64 = 0u64
+    let subs: Vec<CastSubItem> = []
     if try { Option<std.json.Cursor>.Some(c.field("subtitles")?) } catch { _ => Option<std.json.Cursor>.None } is .Some(arr) {
+        let sc: u64 = 0u64
         loop {
-            let _ = try { arr.index(sc)? } catch { _ => break }
+            let elem = try { arr.index(sc)? } catch { _ => break }
             sc += 1u64
+            let sid = try { elem.field("id")?.as_u64()? } catch { _ => sc }
+            let sname = try { elem.field("name")?.as_str()? } catch { _ => "Track $sid" }
+            let slang = try { elem.field("language")?.as_str()? } catch { _ => "" }
+            subs.push(CastSubItem { id: sid, name: move sname, language: move slang })
         }
     }
+    let sc = subs.len()
     CastSnap {
         active: true, device: move device, device_ip: move device_ip, title: move title,
-        state: move state, current_time, duration, sub_count: sc, active_sub,
+        state: move state, current_time, duration, hls_base, hls_end, streaming,
+        sub_count: sc, active_sub, subtitles: move subs,
     }
 }
 
@@ -358,12 +427,15 @@ priv fn fetch_library(sock_path: str) -> (str, Vec<LibraryItem>, str) needs { st
                     let flbl = try { it.field("format_label")?.as_str()? } catch { _ => "" }
                     let fcnt = try { it.field("file_count")?.as_u64()? } catch { _ => 0u64 }
                     let tot = try { it.field("total_bytes")?.as_u64()? } catch { _ => 0u64 }
+                    let dl = try { it.field("downloaded_bytes")?.as_u64()? } catch { _ => tot }
+                    let comp = try { it.field("completed")?.as_bool()? } catch { _ => true }
                     let dir = try { it.field("dir")?.as_str()? } catch { _ => "" }
                     let mf = try { it.field("main_file_path")?.as_str()? } catch { _ => "" }
                     items.push(LibraryItem {
                         info_hash: move ih, name: pretty_catalog_name(raw_name),
                         content_kind: move ckind, format_label: move flbl,
-                        file_count: fcnt, total_bytes: tot, dir: move dir, main_file: move mf,
+                        file_count: fcnt, total_bytes: tot, downloaded_bytes: dl, completed: comp,
+                        dir: move dir, main_file: move mf,
                     })
                 }
             }
@@ -408,6 +480,44 @@ priv fn fetch_local_net_denied(sock_path: str, ip: str) -> Option<bool> needs { 
         }
     }
     .None
+}
+
+/// Detect when a stale background `bloodtorrent-cli` from a previous app bundle is still running.
+/// After an app update/rebuild, macOS `nehelper` invalidates the old binary's Local Network UUID,
+/// so restarting the stale daemon restores Local Network permission automatically.
+priv fn is_daemon_binary_stale(sock_path: str) -> bool needs { std.sys.Fs, std.sys.Net, std.os.Libc, torr_app.ipc.IpcBridge } {
+    let bundled = "/Applications/BloodTorrent.app/Contents/MacOS/bloodtorrent-cli"
+    let disk_st = try { std.sys.Fs.stat(bundled)? } catch { _ => return false }
+    if torr_app.ipc.call(sock_path, "GET", "/api/v1/health", .None) is .Some((code, body)) {
+        if code == 200u16 {
+            let raw: [u8] = body
+            let c = std.json.Cursor.new(raw)
+            let d_inode = try { c.field("exe_inode")?.as_u64()? } catch { _ => 0u64 }
+            let d_size = try { c.field("exe_size")?.as_u64()? } catch { _ => 0u64 }
+            if d_inode == 0u64 && d_size == 0u64 {
+                // Legacy daemon build (predates exe_inode telemetry) -> stale
+                return true
+            }
+            return d_inode != disk_st.inode || d_size != disk_st.len
+        }
+    }
+    false
+}
+
+priv fn wait_daemon_stopped(sock_path: str) needs { std.sys.Net, std.sys.Clock, std.os.Libc, torr_app.ipc.IpcBridge } {
+    for _ in 0u64..45u64 {
+        if torr_app.ipc.call(sock_path, "GET", "/api/v1/health", .None).is_none() {
+            std.time.sleep(std.time.millis(60i64))
+            return
+        }
+        std.time.sleep(std.time.millis(60i64))
+    }
+}
+
+priv fn restart_bundled_daemon(sock_path: str, home_dir: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc, torr_app.ipc.IpcBridge } {
+    let _ = torr_app.ipc.call(sock_path, "POST", "/api/v1/shutdown", .None)
+    wait_daemon_stopped(sock_path)
+    torr_app.ipc.spawn_daemon(home_dir)
 }
 
 priv fn is_castable_kind(kind: str) -> bool {
@@ -506,13 +616,13 @@ priv fn exec_play_target(
                 } else {
                     "Started on $target_name"
                 }
-                emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: false })
+                emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: false, force: true })
                 emit_event(events, wake_w, WorkerEvent.CastSync { snap: move snap, from_action: true })
                 emit_event(events, wake_w, WorkerEvent.ActionDone { msg: move lbl, is_err: false })
             } else {
                 let err_msg = torr_app.ipc.parse_error_msg(body, "Could not cast to $target_name")
                 if err_msg.contains("Local Network blocked") {
-                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: true })
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: true, force: true })
                 }
                 emit_event(events, wake_w, WorkerEvent.ActionDone { msg: move err_msg, is_err: true })
             }
@@ -535,23 +645,52 @@ priv fn run_action_worker(
             .Shutdown => break,
             .Startup => {
                 let (on1, dl1, tr1, _) = fetch_fast(sock_path)
-                if !on1 {
+                let online_now = on1
+                let dl_now = dl1
+                let tr_now = move tr1
+                if !online_now {
                     let _ = torr_app.ipc.spawn_daemon(home_dir)
                     let (on2, dl2, tr2, _) = fetch_fast(sock_path)
-                    emit_event(events, wake_w, WorkerEvent.FastSync { online: on2, dl_bps: dl2, transfers: move tr2 })
-                } else {
-                    emit_event(events, wake_w, WorkerEvent.FastSync { online: true, dl_bps: dl1, transfers: move tr1 })
+                    online_now = on2
+                    dl_now = dl2
+                    tr_now = move tr2
+                } else if is_daemon_binary_stale(sock_path) {
+                    // Auto-replace stale daemon after app update when idle OR when macOS nehelper revoked its old binary UUID
+                    let cast_busy = match fetch_cast(sock_path) {
+                        .Some((cs, _)) => cs.active && cs.state == "PLAYING",
+                        .None => false,
+                    }
+                    let stale_denied = (fetch_local_net_denied(sock_path, "") ?? false)
+                    if (!cast_busy && tr_now.is_empty()) || stale_denied {
+                        let _ = restart_bundled_daemon(sock_path, home_dir)
+                        let (on2, dl2, tr2, _) = fetch_fast(sock_path)
+                        online_now = on2
+                        dl_now = dl2
+                        tr_now = move tr2
+                    }
                 }
+                emit_event(events, wake_w, WorkerEvent.FastSync { online: online_now, dl_bps: dl_now, transfers: move tr_now })
                 let (dd, lib, _) = fetch_library(sock_path)
                 emit_event(events, wake_w, WorkerEvent.LibrarySync { download_dir: move dd, items: move lib })
+                let cast_active_now = false
                 if fetch_cast(sock_path) is .Some((cs, _)) {
+                    cast_active_now = cs.active
                     emit_event(events, wake_w, WorkerEvent.CastSync { snap: move cs, from_action: false })
                 }
                 let devs = fetch_tvs(sock_path)
                 let probe_ip = if devs.is_empty() { "" } else { devs[0].ip.clone() }
                 emit_event(events, wake_w, WorkerEvent.TvsSync { devices: move devs, notify: false })
-                if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
-                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+                if !cast_active_now {
+                    if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
+                        if denied {
+                            // Confirm once more before raising banner (prevents transient wake/Wi-Fi flicker)
+                            std.time.sleep(std.time.millis(250i64))
+                            let d2 = fetch_local_net_denied(sock_path, probe_ip) ?? false
+                            emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: d2, force: d2 })
+                        } else {
+                            emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: false, force: true })
+                        }
+                    }
                 }
             },
             .ScanTvs { notify } => {
@@ -559,7 +698,13 @@ priv fn run_action_worker(
                 let probe_ip = if devs.is_empty() { "" } else { devs[0].ip.clone() }
                 emit_event(events, wake_w, WorkerEvent.TvsSync { devices: move devs, notify })
                 if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
-                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+                    if denied && is_daemon_binary_stale(sock_path) {
+                        let _ = restart_bundled_daemon(sock_path, home_dir)
+                        let d2 = fetch_local_net_denied(sock_path, probe_ip) ?? false
+                        emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: d2, force: !d2 })
+                    } else {
+                        emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied, force: !denied })
+                    }
                 }
             },
             .SyncLibrary => {
@@ -674,12 +819,18 @@ priv fn run_action_worker(
             },
             .CheckPermissions { ip } => {
                 if fetch_local_net_denied(sock_path, ip) is .Some(denied) {
-                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+                    if denied && is_daemon_binary_stale(sock_path) {
+                        let _ = restart_bundled_daemon(sock_path, home_dir)
+                        let d2 = fetch_local_net_denied(sock_path, ip) ?? false
+                        emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: d2, force: !d2 })
+                    } else {
+                        emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied, force: !denied })
+                    }
                 }
             },
             .StopDaemonForRelaunch => {
                 let _ = torr_app.ipc.call(sock_path, "POST", "/api/v1/shutdown", .None)
-                std.time.sleep(std.time.millis(150i64))
+                wait_daemon_stopped(sock_path)
                 emit_event(events, wake_w, WorkerEvent.ReadyToRelaunch)
             },
         }
@@ -713,18 +864,23 @@ priv fn run_live_poller(
             emit_event(events, wake_w, WorkerEvent.FastSync { online, dl_bps, transfers: move transfers })
         }
 
-        // Poll Local Network permission like Blood Hex: 1.5s while denied, 15s while allowed.
+        // Only poll Local Network permission while currently denied (every 2s) so the banner auto-clears
+        // as soon as the user enables it in Settings, without periodic background probes causing flicker when allowed.
         if online {
-            let pnow = std.perf.now_ns()
             let cur_denied = perm_denied.with { a => a.load(std.sync.Ordering.Acquire) }
-            let pgap: u64 = if cur_denied { 1_500_000_000u64 } else { 15_000_000_000u64 }
-            if last_perm_checked_ns == 0u64 || pnow >= last_perm_checked_ns + pgap {
-                last_perm_checked_ns = pnow
-                if fetch_local_net_denied(sock_path, "") is .Some(denied) {
-                    let prev = perm_denied.with { a => a.swap(denied, std.sync.Ordering.AcqRel) }
-                    if denied || denied != prev || !perm_emitted {
-                        perm_emitted = true
-                        emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+            if cur_denied {
+                let pnow = std.perf.now_ns()
+                if last_perm_checked_ns == 0u64 || pnow >= last_perm_checked_ns + 2_000_000_000u64 {
+                    last_perm_checked_ns = pnow
+                    if fetch_local_net_denied(sock_path, "") is .Some(denied) {
+                        let prev = perm_denied.with { a => a.swap(denied, std.sync.Ordering.AcqRel) }
+                        if !denied || denied != prev || !perm_emitted {
+                            perm_emitted = true
+                            emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied, force: !denied })
+                        } else {
+                            // Still denied while waiting after Open Settings -> tick recovery counter
+                            emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: true, force: false })
+                        }
                     }
                 }
             }
@@ -757,6 +913,95 @@ priv fn run_live_poller(
             std.time.sleep(std.time.millis(50i64))
         }
     }
+}
+
+/// Dedicated Thread C: latest-wins scrubber thumbnail fetcher (0% CPU at idle, zero backlog when dragging!).
+priv fn run_thumb_worker(
+    sock_path: str,
+    thumb_rx: std.sync.Receiver<u64>,
+    thumb_req: std.sync.Shared<std.sync.Mutex<ThumbReqState>>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_w: i32,
+) needs { std.sys.Net, std.os.Libc, torr_app.ipc.IpcBridge } {
+    let last_seq: u64 = 0u64
+    loop {
+        if (stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) { break }
+        let _ = try { thumb_rx.recv()? } catch { _ => break }
+        // Coalesce any queued wake pings and keep looping while newer hover positions arrive!
+        loop {
+            if (stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) { return }
+            while thumb_rx.try_recv() is .Ok(_) {}
+            let (seq, bucket, title) = std.sync.Shared.with_mutex(thumb_req, { mut q =>
+                (q.seq, q.bucket, q.title.clone())
+            })
+            if seq == 0u64 || seq == last_seq || title.is_empty() { break }
+            last_seq = seq
+            match torr_app.ipc.call_bytes(sock_path, "GET", "/api/v1/cast/thumb?t=$bucket") {
+                .Some((code, bytes)) => {
+                    if code == 200u16 && bytes.len() == 240u64 * 135u64 * 4u64 {
+                        emit_event(events, wake_w, WorkerEvent.ThumbReady {
+                            title: move title, bucket, rgba: move bytes, unbuffered: false,
+                        })
+                    } else {
+                        emit_event(events, wake_w, WorkerEvent.ThumbReady {
+                            title: move title, bucket, rgba: [], unbuffered: true,
+                        })
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+priv fn quantize_thumb_bucket(secs: f64, duration: f64) -> u64 {
+    let s = if secs < 0.0 { 0.0 } else if duration > 1.0 && secs > duration - 1.0 { duration - 1.0 } else { secs }
+    let step: u64 = if duration > 5400.0 { 5u64 } else if duration > 1200.0 { 4u64 } else { 2u64 }
+    let raw = s.to_u64()
+    (raw / step) * step
+}
+
+priv fn request_thumb_for(
+    mut st: AppState,
+    secs: f64,
+    thumb_req: std.sync.Shared<std.sync.Mutex<ThumbReqState>>,
+    thumb_tx: std.sync.Sink<u64>,
+) {
+    if !st.cast_active || st.cast_duration <= 1.0 || st.cast_title.is_empty() { return }
+    if st.thumb_cache_title != st.cast_title {
+        st.thumb_cache.clear()
+        st.thumb_cache_title = st.cast_title.clone()
+        st.thumb_has_frame = false
+        st.thumb_unbuffered = false
+        st.thumb_req_bucket = std.u64.MAX
+    }
+    let bucket = quantize_thumb_bucket(secs, st.cast_duration)
+    if bucket == st.thumb_shown_bucket && st.thumb_has_frame {
+        st.thumb_unbuffered = false
+        return
+    }
+    // Instant 0.0ms in-memory LRU cache hit!
+    for i in 0u64..st.thumb_cache.len() {
+        if st.thumb_cache[i].bucket == bucket {
+            st.thumb_rgba = st.thumb_cache[i].rgba.clone()
+            st.thumb_dirty = true
+            st.thumb_has_frame = true
+            st.thumb_unbuffered = false
+            st.thumb_shown_bucket = bucket
+            st.thumb_req_bucket = bucket
+            return
+        }
+    }
+    if bucket == st.thumb_req_bucket { return }
+    st.thumb_req_bucket = bucket
+    let next_seq = std.sync.Shared.with_mutex(thumb_req, { mut q =>
+        q.seq += 1u64
+        q.bucket = bucket
+        q.title = st.cast_title.clone()
+        q.seq
+    })
+    let _ = thumb_tx.try_send(next_seq)
 }
 
 // ============================================================================
@@ -796,21 +1041,46 @@ priv fn apply_worker_events(
                 // Avoid stale background polls overwriting fresh optimistic UI clicks/scrubs
                 if !from_action && now_ns < st.cast_optimistic_until_ns {
                     if snap.duration > 0.0 { st.cast_duration = snap.duration }
+                    st.cast_hls_base = snap.hls_base
+                    if snap.hls_end > 0.0 { st.cast_hls_end = snap.hls_end }
+                    st.cast_streaming = snap.streaming
                     st.cast_sub_count = snap.sub_count
+                    st.cast_subtitles = move snap.subtitles
                     continue
                 }
                 st.cast_active = snap.active
                 if snap.active {
+                    let title_changed = st.cast_title != snap.title
                     st.cast_device = snap.device.clone()
                     st.cast_device_ip = snap.device_ip.clone()
                     st.cast_title = move snap.title
                     st.cast_state = move snap.state
-                    if st.pending_seek_secs.is_none() {
+                    if st.cast_state == "PLAYING" || st.cast_state == "PAUSED" || st.cast_state == "BUFFERING" {
+                        st.local_net_denied = false
+                        st.perm_deny_streak = 0u64
+                        st.perm_opened_settings = false
+                        st.perm_denied_polls = 0u64
+                        perm_denied.with { a => a.store(false, std.sync.Ordering.Release) }
+                    }
+                    if !st.scrub_dragging && st.pending_seek_secs.is_none() {
                         st.cast_time = snap.current_time
                     }
                     if snap.duration > 0.0 { st.cast_duration = snap.duration }
+                    st.cast_hls_base = snap.hls_base
+                    st.cast_hls_end = if snap.hls_end > 0.0 { snap.hls_end } else { st.cast_duration }
+                    st.cast_streaming = snap.streaming
                     st.cast_sub_count = snap.sub_count
                     st.cast_active_sub = snap.active_sub
+                    st.cast_subtitles = move snap.subtitles
+                    if title_changed {
+                        st.thumb_cache.clear()
+                        st.thumb_cache_title = st.cast_title.clone()
+                        st.thumb_has_frame = false
+                        st.thumb_unbuffered = false
+                        st.thumb_req_bucket = std.u64.MAX
+                        st.thumb_shown_bucket = std.u64.MAX
+                        st.show_cc_menu = false
+                    }
                     // If a Cast session is already live on startup, reflect that TV in the top-right pill
                     if !st.user_picked_output && st.target_ip.is_empty() && !snap.device_ip.is_empty() {
                         st.target_ip = snap.device_ip.clone()
@@ -823,7 +1093,58 @@ priv fn apply_worker_events(
                     st.cast_state = "IDLE"
                     st.cast_time = 0.0
                     st.cast_duration = 0.0
+                    st.cast_hls_base = 0.0
+                    st.cast_hls_end = 0.0
+                    st.cast_streaming = false
+                    st.cast_sub_count = 0u64
+                    st.cast_active_sub = 0u64
+                    st.cast_subtitles.clear()
+                    st.show_cc_menu = false
+                    st.scrub_hovering = false
+                    st.scrub_dragging = false
                     st.pending_seek_secs = .None
+                    st.thumb_cache.clear()
+                    st.thumb_rgba.clear()
+                    st.thumb_has_frame = false
+                    st.thumb_unbuffered = false
+                    st.thumb_dirty = false
+                    st.thumb_release_needed = true
+                }
+            },
+            .ThumbReady { title, bucket, rgba, unbuffered } => {
+                if !st.cast_active || title != st.cast_title { continue }
+                if unbuffered || rgba.len() != 240u64 * 135u64 * 4u64 {
+                    if bucket == st.thumb_req_bucket {
+                        st.thumb_unbuffered = true
+                    }
+                    continue
+                }
+                // Insert into 64-entry LRU cache
+                let found = false
+                for ci in 0u64..st.thumb_cache.len() {
+                    if st.thumb_cache[ci].bucket == bucket {
+                        st.thumb_cache[ci].rgba = rgba.clone()
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    if st.thumb_cache.len() >= 64u64 {
+                        let kept: Vec<ThumbCacheEntry> = Vec.with_capacity(64u64)
+                        for ci in 1u64..st.thumb_cache.len() {
+                            kept.push(st.thumb_cache[ci].clone())
+                        }
+                        st.thumb_cache = move kept
+                    }
+                    st.thumb_cache.push(ThumbCacheEntry { bucket, rgba: rgba.clone() })
+                }
+                // Show immediately if it matches the latest hovered bucket or we don't have a frame yet
+                if bucket == st.thumb_req_bucket || !st.thumb_has_frame {
+                    st.thumb_rgba = move rgba
+                    st.thumb_dirty = true
+                    st.thumb_has_frame = true
+                    st.thumb_unbuffered = false
+                    st.thumb_shown_bucket = bucket
                 }
             },
             .LibrarySync { download_dir, items } => {
@@ -847,16 +1168,27 @@ priv fn apply_worker_events(
                 }
                 st.devices = move devices
             },
-            .PermissionsSync { local_net_denied } => {
-                st.local_net_denied = local_net_denied
-                perm_denied.with { a => a.store(local_net_denied, std.sync.Ordering.Release) }
+            .PermissionsSync { local_net_denied, force } => {
                 if local_net_denied {
-                    if st.perm_opened_settings {
-                        st.perm_denied_polls += 1u64
+                    st.perm_deny_streak += 1u64
+                    if force {
+                        st.perm_dismissed = false
+                    }
+                    // Require either explicit -2 failure (force) or 2 consecutive passive denials before showing banner
+                    if force || st.perm_deny_streak >= 2u64 || st.local_net_denied {
+                        st.local_net_denied = true
+                        perm_denied.with { a => a.store(true, std.sync.Ordering.Release) }
+                        if st.perm_opened_settings {
+                            st.perm_denied_polls += 1u64
+                        }
                     }
                 } else {
+                    st.local_net_denied = false
+                    st.perm_dismissed = false
+                    st.perm_deny_streak = 0u64
                     st.perm_opened_settings = false
                     st.perm_denied_polls = 0u64
+                    perm_denied.with { a => a.store(false, std.sync.Ordering.Release) }
                 }
             },
             .ReadyToRelaunch => {
@@ -989,7 +1321,7 @@ priv fn build_cmdk_entries(st: AppState) -> Vec<CmdKEntry> {
     }
 
     // Permission recovery actions when Local Network is blocked
-    if st.local_net_denied {
+    if st.local_net_denied && !st.cast_active {
         let sp = score_cmdk_match(ql, "Open Local Network Settings", "System Settings > Privacy & Security > Local Network", "permission privacy tv chromecast blocked")
         if sp > 0u64 {
             raw.push(CmdKEntry {
@@ -1154,7 +1486,7 @@ priv fn sync_status_bar(mut st: AppState) needs { torr_app.ipc.MacUiBridge } {
         out.push_str("S\n")
     }
 
-    if st.local_net_denied {
+    if st.local_net_denied && !st.cast_active {
         out.push_str("I\t6\t0\t1\t\t\tLocal Network Access Needed...\texclamationmark.triangle.fill\tamber\n")
         out.push_str("I\t7\t0\t1\t\t\tRelaunch BloodTorrent\tarrow.clockwise\n")
         out.push_str("S\n")
@@ -1381,6 +1713,8 @@ priv fn handle_msg(
     mut st: AppState,
     move msg: Msg,
     tx: std.sync.Sink<WorkerJob>,
+    thumb_req: std.sync.Shared<std.sync.Mutex<ThumbReqState>>,
+    thumb_tx: std.sync.Sink<u64>,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
     perm_denied: std.sync.Shared<std.sync.Atomic<bool>>,
     mut cmds: ui.Cmds<Msg>,
@@ -1400,7 +1734,7 @@ priv fn handle_msg(
                 if st.toast_ticks == 0u64 { st.toast_msg = "" }
             }
             // Smooth local 1Hz Cast playback clock between background TV polls
-            if st.cast_active && st.cast_state == "PLAYING" && st.pending_seek_secs.is_none() {
+            if st.cast_active && st.cast_state == "PLAYING" && !st.scrub_dragging && st.pending_seek_secs.is_none() {
                 st.cast_time += 1.0
                 if st.cast_duration > 0.0 && st.cast_time > st.cast_duration {
                     st.cast_time = st.cast_duration
@@ -1427,12 +1761,33 @@ priv fn handle_msg(
         .ToggleOutputMenu => {
             st.show_output_menu = !st.show_output_menu
             if st.show_output_menu {
+                st.show_cc_menu = false
                 st.scanning_tvs = true
                 dispatch_job(tx, WorkerJob.ScanTvs { notify: false })
             }
         },
         .CloseOutputMenu => {
             st.show_output_menu = false
+        },
+        .ToggleCcMenu => {
+            if st.cast_subtitles.len() <= 1u64 {
+                let next_sub = if st.cast_active_sub > 0u64 {
+                    0u64
+                } else if !st.cast_subtitles.is_empty() {
+                    st.cast_subtitles[0].id
+                } else {
+                    1u64
+                }
+                st.cast_active_sub = next_sub
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 2_000_000_000u64
+                dispatch_job(tx, WorkerJob.CastSubtitle { track_id: next_sub })
+            } else {
+                st.show_cc_menu = !st.show_cc_menu
+                if st.show_cc_menu { st.show_output_menu = false }
+            }
+        },
+        .CloseCcMenu => {
+            st.show_cc_menu = false
         },
         .SelectMac => {
             st.user_picked_output = true
@@ -1549,6 +1904,57 @@ priv fn handle_msg(
             st.pending_seek_secs = .Some(clamped)
             st.seek_settle_ticks = 1u64
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            request_thumb_for(mut st, clamped, thumb_req, thumb_tx)
+        },
+        .ScrubMove { secs, ratio, tx: track_x, ty: track_y, tw: track_w } => {
+            st.scrub_hovering = true
+            st.scrub_hover_secs = secs
+            st.scrub_hover_ratio = ratio
+            st.scrub_track_x = track_x
+            st.scrub_track_y = track_y
+            st.scrub_track_w = track_w
+            if st.scrub_dragging {
+                st.cast_time = secs
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 4_000_000_000u64
+            }
+            request_thumb_for(mut st, secs, thumb_req, thumb_tx)
+        },
+        .ScrubLeave => {
+            if !st.scrub_dragging {
+                st.scrub_hovering = false
+            }
+        },
+        .ScrubDown { secs, ratio, tx: track_x, ty: track_y, tw: track_w } => {
+            st.scrub_pre_drag_secs = st.cast_time
+            st.scrub_dragging = true
+            st.scrub_hovering = true
+            st.scrub_hover_secs = secs
+            st.scrub_hover_ratio = ratio
+            st.scrub_track_x = track_x
+            st.scrub_track_y = track_y
+            st.scrub_track_w = track_w
+            st.cast_time = secs
+            st.pending_seek_secs = .None
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 6_000_000_000u64
+            request_thumb_for(mut st, secs, thumb_req, thumb_tx)
+        },
+        .ScrubUp { secs, ratio } => {
+            if st.scrub_dragging {
+                st.scrub_dragging = false
+                st.scrub_hover_secs = secs
+                st.scrub_hover_ratio = ratio
+                st.cast_time = secs
+                st.pending_seek_secs = .None
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 5_000_000_000u64
+                dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: secs })
+            }
+        },
+        .ScrubCancel => {
+            if st.scrub_dragging {
+                st.scrub_dragging = false
+                st.scrub_hovering = false
+                st.cast_time = st.scrub_pre_drag_secs
+            }
         },
         .CastTogglePlayPause => {
             if st.cast_active {
@@ -1564,7 +1970,7 @@ priv fn handle_msg(
                 let clamped = if next < 0.0 { 0.0 } else if st.cast_duration > 0.0 && next > st.cast_duration { st.cast_duration } else { next }
                 st.cast_time = clamped
                 st.pending_seek_secs = .None
-                st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 4_000_000_000u64
                 dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: clamped })
             }
         },
@@ -1574,10 +1980,20 @@ priv fn handle_msg(
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_000_000_000u64
             dispatch_job(tx, WorkerJob.CastSubtitle { track_id: next_sub })
         },
+        .CastSubtitleSelect { track_id } => {
+            st.show_cc_menu = false
+            st.cast_active_sub = track_id
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            dispatch_job(tx, WorkerJob.CastSubtitle { track_id })
+        },
         .OpenLocalNetSettings => {
             st.perm_opened_settings = true
+            st.perm_dismissed = false
             let _ = torr_app.ipc.open_local_network_settings()
             dispatch_job(tx, WorkerJob.CheckPermissions { ip: st.target_ip.clone() })
+        },
+        .DismissPermBanner => {
+            st.perm_dismissed = true
         },
         .RelaunchApp => {
             st.busy_action = "Relaunching..."
@@ -1638,6 +2054,7 @@ priv fn handle_msg(
         },
         .DismissAll => {
             if st.cmdk_open { st.cmdk_open = false; st.cmdk_field.set(""); st.cmdk_selected = 0u64 }
+            else if st.show_cc_menu { st.show_cc_menu = false }
             else if st.show_output_menu { st.show_output_menu = false }
             else if !st.confirm_remove.is_empty() { st.confirm_remove = "" }
             else if !st.toast_msg.is_empty() { st.toast_msg = ""; st.toast_ticks = 0u64 }
@@ -1995,7 +2412,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
             v.rect("bar-sep", ui.Box { style: st_line, w: .Fill, h: .Fixed { pt: 1.0 } })
 
             // ---- LOCAL NETWORK PERMISSION BANNER (Hex-style: Denied / Waiting / Stale recovery) ----
-            if st.local_net_denied {
+            if st.local_net_denied && !st.perm_dismissed && !st.cast_active {
                 let perm_stale = st.perm_opened_settings && st.perm_denied_polls >= 4u64
                 let perm_title = if perm_stale {
                     "Still blocked by macOS Local Network?"
@@ -2025,6 +2442,10 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 v.button_styled("perm-rl", "Relaunch", st_sm_btn, Msg.RelaunchApp)
                             }
                             v.button_styled("perm-btn", "Open Settings", st_sm_btn, Msg.OpenLocalNetSettings)
+                            v.row("perm-x", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(4.0) }, { mut v =>
+                                draw_icon(mut v, "perm-xi", "xmark", 11.0, c_muted())
+                            })
+                            v.on_click(Msg.DismissPermBanner)
                         })
                     })
                 })
@@ -2260,10 +2681,15 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 for i in 0u64..st.library.len() {
                                     let item = st.library[i]
                                     let badge = kind_badge_text(item.content_kind, item.format_label, item.file_count)
-                                    let meta_line = if badge.is_empty() {
+                                    let size_str = if item.completed {
                                         torr_app.ipc.fmt_size(item.total_bytes)
                                     } else {
-                                        "${torr_app.ipc.fmt_size(item.total_bytes)} · $badge"
+                                        "Incomplete (${torr_app.ipc.fmt_size(item.downloaded_bytes)} / ${torr_app.ipc.fmt_size(item.total_bytes)})"
+                                    }
+                                    let meta_line = if badge.is_empty() {
+                                        size_str
+                                    } else {
+                                        "$size_str · $badge"
                                     }
                                     let act_lbl = if item.content_kind == "video" {
                                         if is_tv { "Cast" } else { "Watch" }
@@ -2310,7 +2736,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                 })
             }
 
-            // ---- NOW CASTING REMOTE + GPU DRAGGABLE TIMELINE SCRUBBER ----
+            // ---- NOW CASTING REMOTE + INLINE GPU TIMELINE SCRUBBER ----
             if st.cast_active {
                 v.rect("rem-sep", ui.Box { style: st_line, w: .Fill, h: .Fixed { pt: 1.0 } })
                 v.col("rem-dock", ui.Box { style: st_remote, w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
@@ -2318,17 +2744,115 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                         let vp_w = v.vp().w
                         let raw_w = vp_w - 170.0
                         let scrub_w = if raw_w > 180.0 { raw_w } else { 180.0 }
+                        let dur_f = st.cast_duration
+                        let disp_time = if st.scrub_dragging { st.scrub_hover_secs } else { st.cast_time }
+                        let disp_ratio = ui.clamp01((disp_time / dur_f).to_f32())
+                        let buf_r0 = ui.clamp01((st.cast_hls_base / dur_f).to_f32())
+                        let buf_r1 = ui.clamp01((if st.cast_hls_end > st.cast_hls_base { st.cast_hls_end / dur_f } else { disp_time / dur_f }).to_f32())
+                        let thumb_sz: f32 = if st.scrub_dragging { 15.0 } else if st.scrub_hovering { 14.0 } else { 12.0 }
+                        let track_h: f32 = if st.scrub_hovering || st.scrub_dragging { 6.0 } else { 4.0 }
+                        let travel = if scrub_w > thumb_sz { scrub_w - thumb_sz } else { 1.0 }
+                        let thumb_x = travel * disp_ratio
+                        let fill_w = if disp_ratio > 0.0 { thumb_x + thumb_sz * 0.5 } else { 0.0 }
+                        let buf_left = scrub_w * buf_r0
+                        let buf_w = if buf_r1 > buf_r0 { scrub_w * (buf_r1 - buf_r0) } else { 0.0 }
+                        let hover_x_local = travel * st.scrub_hover_ratio + thumb_sz * 0.5
+
                         v.row("rem-scrub-row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }, { mut v =>
-                            v.text("rem-t0", torr_app.ipc.fmt_clock(st.cast_time), st_mono_time)
-                            ui.kit.slider(
-                                mut v,
-                                "rem-slider",
-                                "Seek playback",
-                                st.cast_time.to_f32(),
-                                ui.kit.SliderSpec { min: 0.0, max: st.cast_duration.to_f32(), step: 1.0, width: scrub_w, disabled: false },
-                                .Dark,
-                                { s => Msg.CastScrub { secs: s } },
-                            )
+                            v.text("rem-t0", torr_app.ipc.fmt_clock(disp_time), st_mono_time)
+                            v.stack("rem-scrub", ui.Box { w: .Fixed { pt: scrub_w }, h: .Fixed { pt: 24.0 } }, { mut v =>
+                                // Visual timeline layers (non-interactive; hit box below captures hover + drag + keys)
+                                v.stack("scrub-vis", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+                                    v.decorative()
+                                    v.row("scrub-tr-row", ui.Box { w: .Fill, h: .Fill, align: .Center }, { mut v =>
+                                        let tr_st = v.style(ui.Style {
+                                            corners: .Capsule,
+                                            bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.14)),
+                                            clip_children: true,
+                                        })
+                                        v.stack("scrub-tr", ui.Box { w: .Fill, h: .Fixed { pt: track_h }, style: tr_st }, { mut v =>
+                                            // Buffered / instant-seekable window bar
+                                            if buf_w > 2.0 {
+                                                let buf_st = v.style(ui.Style {
+                                                    corners: .Capsule,
+                                                    bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.22)),
+                                                })
+                                                v.row("scrub-buf-pad", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: buf_left, top: 0.0, right: 0.0, bottom: 0.0 } }, { mut v =>
+                                                    v.rect("scrub-buf", ui.Box { w: .Fixed { pt: buf_w }, h: .Fill, style: buf_st })
+                                                })
+                                            }
+                                            // Played crimson fill
+                                            if fill_w > 0.5 {
+                                                let fl_st = v.style(ui.Style {
+                                                    corners: .Capsule,
+                                                    bg: .Some(c_crimson()),
+                                                })
+                                                v.rect("scrub-fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fl_st })
+                                            }
+                                        })
+                                    })
+                                    // Subtle white hairline tick at hover position when hovering without dragging
+                                    if st.scrub_hovering && !st.scrub_dragging {
+                                        let hx = if hover_x_local > 1.0 { hover_x_local - 1.0 } else { 0.0 }
+                                        let tick_st = v.style(ui.Style {
+                                            corners: .Capsule,
+                                            bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.72)),
+                                        })
+                                        v.row("scrub-tick-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: hx, top: 0.0, right: 0.0, bottom: 0.0 } }, { mut v =>
+                                            v.rect("scrub-tick", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 12.0 }, style: tick_st })
+                                        })
+                                    }
+                                    // Crisp circular thumb
+                                    let thumb_st = v.style(ui.Style {
+                                        corners: .Circle,
+                                        bg: .Some(c_white()),
+                                        border: .Some(ui.Color.from_rgb(0x000000u32, 0.35)),
+                                        border_w: 1.0,
+                                        shadow_blur: 6.0,
+                                        shadow_dy: 2.0,
+                                        shadow_alpha: 0.45,
+                                    })
+                                    v.row("scrub-th-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: thumb_x, top: 0.0, right: 0.0, bottom: 0.0 } }, { mut v =>
+                                        v.rect("scrub-th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: thumb_st })
+                                    })
+                                })
+                                // Unified hit / pointer / drag / keyboard layer
+                                v.rect("scrub-hit", ui.Box { w: .Fill, h: .Fill })
+                                v.on_input({ move ev =>
+                                    let span = if ev.rect.w > 14.0 { ev.rect.w - 14.0 } else { 1.0 }
+                                    let r = ui.clamp01((ev.x - 7.0) / span)
+                                    let s = r.to_f64() * dur_f
+                                    match ev.kind {
+                                        .Move => ui.Reply.Send(Msg.ScrubMove { secs: s, ratio: r, tx: ev.rect.x, ty: ev.rect.y, tw: ev.rect.w }),
+                                        .Leave => ui.Reply.Send(Msg.ScrubLeave),
+                                        .Down { button, clicks: _ } => {
+                                            if button is .Left {
+                                                ui.Reply.Send(Msg.ScrubDown { secs: s, ratio: r, tx: ev.rect.x, ty: ev.rect.y, tw: ev.rect.w })
+                                            } else {
+                                                ui.Reply.Pass
+                                            }
+                                        },
+                                        .Up { button } => {
+                                            if button is .Left {
+                                                ui.Reply.Send(Msg.ScrubUp { secs: s, ratio: r })
+                                            } else {
+                                                ui.Reply.Pass
+                                            }
+                                        },
+                                        .Cancel => ui.Reply.Send(Msg.ScrubCancel),
+                                        .Key { key, repeat: _ } => {
+                                            match key {
+                                                .Left => ui.Reply.Send(Msg.CastSeekDelta { delta: -5.0 }),
+                                                .Right => ui.Reply.Send(Msg.CastSeekDelta { delta: 5.0 }),
+                                                .Home => ui.Reply.Send(Msg.CastControl { action: "seek", val: 0.0 }),
+                                                .End => ui.Reply.Send(Msg.CastControl { action: "seek", val: dur_f }),
+                                                _ => ui.Reply.Pass,
+                                            }
+                                        },
+                                        _ => ui.Reply.Pass,
+                                    }
+                                })
+                            })
                             v.text("rem-t1", torr_app.ipc.fmt_clock(st.cast_duration), st_mono_time)
                         })
                     }
@@ -2358,7 +2882,15 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             v.button_styled("rb-pp", if paused { "Play" } else { "Pause" }, st_sm_btn, Msg.CastControl { action: if paused { "resume" } else { "pause" }, val: 0.0 })
                             v.button_styled("rb-fw", "+30s", st_sm_btn, Msg.CastControl { action: "seek", val: seek_fwd })
                             if st.cast_sub_count > 0u64 {
-                                v.button_styled("rb-cc", if st.cast_active_sub > 0u64 { "CC On" } else { "CC" }, st_sm_btn, Msg.CastSubtitleToggle)
+                                let st_cc_on = v.style(ui.Style {
+                                    bg: .Some(c_crimson_soft()), hover_bg: .Some(ui.Color.from_rgb(0xe5283bu32, 0.24)),
+                                    border: .Some(c_crimson_ring()), border_w: 1.0,
+                                    radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(11.0, 6.0),
+                                    color: .Some(c_white()), font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD },
+                                    text_trim: .Cap,
+                                })
+                                let cc_lbl = if st.cast_active_sub > 0u64 { "CC On" } else { "CC" }
+                                v.button_styled("rb-cc", cc_lbl, if st.cast_active_sub > 0u64 { st_cc_on } else { st_sm_btn }, Msg.ToggleCcMenu)
                             }
                             v.button_styled("rb-stop", "Stop", st_sm_red, Msg.CastControl { action: "stop", val: 0.0 })
                         })
@@ -2400,7 +2932,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 v.on_click(Msg.ScanDevices)
                             })
 
-                            if st.local_net_denied {
+                            if st.local_net_denied && !st.cast_active {
                                 v.row("tp-perm", ui.Box { style: st_warn_bar, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
                                     v.text("tp-pt", "Local Network off", st_amber_txt)
                                     v.button_styled("tp-pb", "Open Settings", st_sm_btn, Msg.OpenLocalNetSettings)
@@ -2524,6 +3056,120 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
             })
         }
 
+        // ---- INLINE SCRUBBER FLOATING THUMBNAIL PREVIEW CARD (Zero layout shift, Metal GPU texture!) ----
+        if st.cast_active && st.cast_duration > 1.0 && (st.scrub_hovering || st.scrub_dragging) && !st.cmdk_open && !st.show_output_menu && !st.show_cc_menu {
+            let vp = v.vp()
+            let card_w: f32 = 168.0
+            let card_h: f32 = 116.0
+            let ptr_x = st.scrub_track_x + st.scrub_hover_ratio * (if st.scrub_track_w > 14.0 { st.scrub_track_w - 14.0 } else { 1.0 }) + 7.0
+            let raw_left = ptr_x - card_w * 0.5
+            let max_left = if vp.w > card_w + 14.0 { vp.w - card_w - 14.0 } else { 14.0 }
+            let left_pt = if raw_left < 14.0 { 14.0 } else if raw_left > max_left { max_left } else { raw_left }
+            let raw_top = if st.scrub_track_y > card_h + 10.0 { st.scrub_track_y - card_h - 10.0 } else { vp.h - card_h - 104.0 }
+            let top_pt = if raw_top < 12.0 { 12.0 } else { raw_top }
+
+            let thumb_layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
+            let thumb_card_st = v.style(ui.Style {
+                overlay: true, blocks_input: false,
+                bg: .Some(ui.Color.from_rgb(0x111116u32, 0.96)),
+                border: .Some(c_border_hi()), border_w: 1.0,
+                radius: 10.0, corners: .Squircle,
+                pad: ui.Insets.all(4.0),
+                shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.56,
+            })
+            let frame_box_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x070709u32, 1.0)),
+                radius: 7.0, corners: .Squircle,
+                clip_children: true,
+            })
+            let ts_txt_st = v.style(ui.Style {
+                color: .Some(c_white()),
+                font: ui.Font { size_pt: 11.5, face: ui.FACE_TABULAR_MONO },
+                text_trim: .Cap,
+            })
+            let jump_txt_st = v.style(ui.Style {
+                color: .Some(c_crimson_hi()),
+                font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD },
+                text_trim: .Cap,
+            })
+            let outside_buf = st.cast_hls_end > 1.0 && (st.scrub_hover_secs < st.cast_hls_base || st.scrub_hover_secs > st.cast_hls_end)
+
+            v.col("thumb-preview-layer", ui.Box {
+                style: thumb_layer_st, w: .Fill, h: .Fill,
+                pad: ui.Insets { left: left_pt, top: top_pt, right: 0.0, bottom: 0.0 },
+            }, { mut v =>
+                v.decorative()
+                v.col("thumb-card", ui.Box { style: thumb_card_st, w: .Fixed { pt: card_w }, h: .Hug, align: .Center, gap: 4.0 }, { mut v =>
+                    v.stack("thumb-frame", ui.Box { style: frame_box_st, w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 90.0 } }, { mut v =>
+                        if !st.thumb_img_id.is_none() && st.thumb_has_frame && !st.thumb_unbuffered {
+                            v.image_styled("thumb-img", ui.Size { w: 160.0, h: 90.0 }, st.thumb_img_id, frame_box_st)
+                        } else if st.thumb_unbuffered {
+                            v.col("thumb-unbuf", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0 }, { mut v =>
+                                draw_icon(mut v, "thumb-u-ic", "bolt.fill", 14.0, c_crimson_hi())
+                                v.text("thumb-u-t", "Click to jump", st_muted_txt)
+                            })
+                        } else {
+                            v.col("thumb-load", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
+                                draw_spinner(mut v, "thumb-sp", 14.0, c_sub(), st.reduce_motion)
+                            })
+                        }
+                    })
+                    v.row("thumb-meta", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 1.0) }, { mut v =>
+                        v.text("thumb-ts", torr_app.ipc.fmt_clock(st.scrub_hover_secs), ts_txt_st)
+                        if outside_buf && st.cast_streaming {
+                            v.text("thumb-jmp", "Stream", jump_txt_st)
+                        }
+                    })
+                })
+            })
+        }
+
+        // ---- FLOATING SUBTITLES (CC) TRACK PICKER POPOVER ----
+        if st.show_cc_menu && st.cast_active && !st.cast_subtitles.is_empty() {
+            let scrim_cc = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.14)) })
+            let pop_cc = v.style(ui.Style {
+                overlay: true, blocks_input: true, frost: 0.88,
+                bg: .Some(c_popover()), border: .Some(c_border_hi()), border_w: 1.0,
+                radius: 12.0, corners: .Squircle, pad: ui.Insets.all(10.0),
+                shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.48,
+                fade_enter: anim, fade_exit: anim, enter_dy: dy_sm,
+            })
+            v.stack("cc-popover-layer", ui.Box { style: scrim_cc, w: .Fill, h: .Fill }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseCcMenu)
+                v.rect("cc-scrim", ui.Box { w: .Fill, h: .Fill })
+                v.on_click(Msg.CloseCcMenu)
+                v.decorative()
+
+                v.col("cc-pop-pos", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .End, pad: ui.Insets { left: 16.0, top: 16.0, right: 64.0, bottom: 72.0 } }, { mut v =>
+                    v.col("cc-pop-panel", ui.Box { style: pop_cc, w: .Fixed { pt: 260.0 }, h: .Hug, gap: 4.0 }, { mut v =>
+                        v.row("cc-hdr", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 2.0) }, { mut v =>
+                            v.text("cc-t", "SUBTITLES", st_muted_txt)
+                        })
+                        let off_sel = st.cast_active_sub == 0u64
+                        v.row("cc-off", ui.Box { style: if off_sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                            v.text("cc-off-t", "Off", st_label)
+                            if off_sel { draw_icon(mut v, "cc-off-ck", "checkmark", 12.0, c_crimson_hi()) }
+                        })
+                        v.on_click(Msg.CastSubtitleSelect { track_id: 0u64 })
+                        for i in 0u64..st.cast_subtitles.len() {
+                            let tr = st.cast_subtitles[i]
+                            let sel = st.cast_active_sub == tr.id
+                            let lbl = if tr.language.is_empty() || tr.language == "und" {
+                                trunc_label(tr.name, 28u64)
+                            } else {
+                                "${trunc_label(tr.name, 22u64)} (${tr.language})"
+                            }
+                            v.row("cc-tr-$i", ui.Box { style: if sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                                v.text("cc-tn-$i", lbl, st_label)
+                                if sel { draw_icon(mut v, "cc-ck-$i", "checkmark", 12.0, c_crimson_hi()) }
+                            })
+                            v.on_click(Msg.CastSubtitleSelect { track_id: tr.id })
+                        }
+                    })
+                })
+            })
+        }
+
         // ---- WINDOW DRAG-AND-DROP HOVER OVERLAY (Blood Hex file_drop_mac pattern) ----
         if st.drop_hovering {
             let drop_scrim = v.style(ui.Style {
@@ -2573,6 +3219,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
     let job_tx = job_ch.sink()
     defer std.sync.Sink.release(move job_tx)
 
+    let thumb_ch = std.sync.Channel.new<u64>(8u64)
+    defer std.sync.Channel.release(move thumb_ch)
+    let thumb_tx = thumb_ch.sink()
+    defer std.sync.Sink.release(move thumb_tx)
+    let thumb_req = std.sync.Shared.new_mutex<ThumbReqState>(ThumbReqState { seq: 0u64, bucket: 0u64, title: "" })
+    defer std.sync.Shared.release_mutex(move thumb_req)
+
     let status_h = torr_app.ipc.status_open(wake_w)
     defer torr_app.ipc.status_close(status_h)
     defer torr_app.ipc.detach_file_drop()
@@ -2581,6 +3234,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
         sock_path: sock.clone(),
         daemon_online: false,
         local_net_denied: false,
+        perm_dismissed: false,
+        perm_deny_streak: 0u64,
         perm_opened_settings: false,
         perm_denied_polls: 0u64,
         drop_hovering: false,
@@ -2596,6 +3251,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
         active_tab: 0u8,
         input_field: ui.TextField {},
         show_output_menu: false,
+        show_cc_menu: false,
         scanning_tvs: true,
         user_picked_output: false,
         target_ip: "",
@@ -2615,11 +3271,33 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
         cast_state: "",
         cast_time: 0.0,
         cast_duration: 0.0,
+        cast_hls_base: 0.0,
+        cast_hls_end: 0.0,
+        cast_streaming: false,
         cast_sub_count: 0u64,
         cast_active_sub: 0u64,
+        cast_subtitles: [],
         cast_optimistic_until_ns: 0u64,
         pending_seek_secs: .None,
         seek_settle_ticks: 0u64,
+        scrub_hovering: false,
+        scrub_dragging: false,
+        scrub_pre_drag_secs: 0.0,
+        scrub_hover_secs: 0.0,
+        scrub_hover_ratio: 0.0,
+        scrub_track_x: 0.0,
+        scrub_track_y: 0.0,
+        scrub_track_w: 180.0,
+        thumb_img_id: ui.ImageId.none(),
+        thumb_rgba: [],
+        thumb_dirty: false,
+        thumb_release_needed: false,
+        thumb_has_frame: false,
+        thumb_unbuffered: false,
+        thumb_shown_bucket: std.u64.MAX,
+        thumb_req_bucket: std.u64.MAX,
+        thumb_cache_title: "",
+        thumb_cache: [],
         busy_action: "",
         confirm_remove: "",
         toast_msg: "",
@@ -2632,6 +3310,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
 
     let exit_code: u8 = 0u8
     job_ch.with_receiver { job_rx =>
+        thumb_ch.with_receiver { thumb_rx =>
         scope {
             let action_t = fork {
                 let s = sock.clone()
@@ -2651,6 +3330,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                 defer std.sync.Shared.release_atomic(move sf)
                 defer std.sync.Shared.release_atomic(move pd)
                 run_live_poller(s, ev, sf, pd, wake_w)
+            }
+            let thumb_t = fork {
+                let s = sock.clone()
+                let rx = thumb_rx.share()
+                let rq = thumb_req.share()
+                let ev = events.share()
+                let sf = stop_flag.share()
+                defer std.sync.Receiver.release(move rx)
+                defer std.sync.Shared.release_mutex(move rq)
+                defer std.sync.Shared.release_mutex(move ev)
+                defer std.sync.Shared.release_atomic(move sf)
+                run_thumb_worker(s, rx, rq, ev, sf, wake_w)
             }
 
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -2705,13 +3396,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                             let leased = r.take_slot(slot)
                             if move leased is .Some(lw) {
                                 defer r.restore_slot(slot, move lw)
+                                if st.thumb_release_needed {
+                                    if !st.thumb_img_id.is_none() {
+                                        lw.sh.release_image(st.thumb_img_id)
+                                        st.thumb_img_id = ui.ImageId.none()
+                                    }
+                                    st.thumb_release_needed = false
+                                }
+                                if st.thumb_dirty && st.thumb_rgba.len() == 240u64 * 135u64 * 4u64 {
+                                    st.thumb_img_id = lw.sh.replace_image(st.thumb_img_id, st.thumb_rgba, 240u64, 135u64)
+                                    st.thumb_dirty = false
+                                }
                                 draw_app(st, mut lw.session.scene.draft)
                             }
                             pump = r.after_draw()
                         }
                         .On { slot, msg } => {
                             let sink = r.begin_on_any(slot)
-                            handle_msg(mut st, move msg, job_tx, events, perm_denied, mut sink, wake_r, wake_w)
+                            handle_msg(mut st, move msg, job_tx, thumb_req, thumb_tx, events, perm_denied, mut sink, wake_r, wake_w)
                             pump = r.end_on_any(slot, move sink)
                         }
                         .ShellChange { .. } => {
@@ -2726,8 +3428,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
             stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
             let _ = job_tx.try_send(WorkerJob.Shutdown)
             job_tx.close()
+            thumb_tx.close()
             std.tasks.Task.join_ok(move action_t)
             std.tasks.Task.join_ok(move poller_t)
+            std.tasks.Task.join_ok(move thumb_t)
+        }
         }
     }
     exit_code

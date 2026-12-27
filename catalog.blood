@@ -6,6 +6,21 @@ pub const CATALOG_FILE: str = ".torr-catalog.json"
 pub const STATE_DIR: str = ".torr-state"
 pub const BEACON_FILE: str = "daemon.json"
 pub const TOKEN_FILE: str = "api-token"
+pub const COMPLETE_MARKER: str = ".torr-complete"
+pub const INCOMPLETE_MARKER: str = ".torr-incomplete"
+pub const SESSION_DIR: str = "torrents"
+
+pub struct SavedTorrent {
+    pub info_hash_hex: str
+    pub name: str
+    pub stream_mode: bool
+    pub paused: bool
+    pub private_flag: bool
+    pub finished: bool
+    pub added_at: str
+    pub trackers: Vec<str>
+    pub raw_info: Option<Vec<u8>>
+}
 
 pub struct CatalogEntry {
     pub info_hash: str
@@ -49,8 +64,187 @@ pub fn remove_beacon(download_dir: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
 }
 
+/// Mark a torrent output folder as incomplete (removes any stale completion marker).
+pub fn mark_folder_incomplete(folder: str, info_hash_hex: str, total_bytes: u64) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    let comp = std.path.join(folder, COMPLETE_MARKER)
+    let _ = try { std.sys.Fs.remove(comp)?; true } catch { _ => false }
+    let inc = std.path.join(folder, INCOMPLETE_MARKER)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"info_hash\":")
+    torr.sys.push_json_str(mut out, info_hash_hex)
+    out.push_str(",\"total_bytes\":")
+    out.push_u64(total_bytes)
+    out.push_byte('}')
+    let _ = try { std.sys.Fs.write_atomic(inc, out)?; true } catch { _ => false }
+}
+
+/// Mark a torrent output folder as SHA-1 verified complete (removes incomplete marker).
+pub fn mark_folder_complete(folder: str, info_hash_hex: str, total_bytes: u64) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    let comp = std.path.join(folder, COMPLETE_MARKER)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"info_hash\":")
+    torr.sys.push_json_str(mut out, info_hash_hex)
+    out.push_str(",\"total_bytes\":")
+    out.push_u64(total_bytes)
+    out.push_byte('}')
+    let _ = try { std.sys.Fs.write_atomic(comp, out)?; true } catch { _ => false }
+    let inc = std.path.join(folder, INCOMPLETE_MARKER)
+    let _ = try { std.sys.Fs.remove(inc)?; true } catch { _ => false }
+}
+
+/// Check whether `allocated` physical bytes on disk indicate a sparse/incomplete file of logical `total` bytes.
+pub fn is_sparse_incomplete(allocated: u64, total: u64) -> bool {
+    if total < 1048576u64 {
+        return false
+    }
+    let threshold = total - (total / 20u64)
+    allocated < threshold
+}
+
+/// Check whether a local media file looks like an incomplete/sparse torrent file.
+/// Returns `Some((allocated_bytes, total_bytes))` if incomplete/sparse, else `None`.
+pub fn detect_incomplete_file(path: str) -> Option<(u64, u64)> needs { std.sys.Fs, torr.sys.OsExt } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return .None }
+    if st.kind != .File { return .None }
+    let total = st.len
+    let alloc = std.num.min(total, torr.sys.file_allocated_bytes(path))
+
+    let has_incomp = false
+    let cur = try { std.path.parent(path)? } catch { _ => "" }
+    for _ in 0u64..3u64 {
+        if cur.is_empty() { break }
+        if (std.sys.Fs.exists(std.path.join(cur, INCOMPLETE_MARKER)) ?? false) {
+            has_incomp = true
+            break
+        }
+        if (std.sys.Fs.exists(std.path.join(cur, COMPLETE_MARKER)) ?? false) {
+            break
+        }
+        let next = try { std.path.parent(cur)? } catch { _ => "" }
+        if next.is_empty() || next == cur { break }
+        cur = move next
+    }
+    if has_incomp || is_sparse_incomplete(alloc, total) {
+        return .Some((alloc, total))
+    }
+    .None
+}
+
+/// Persist an active torrent's state into `<download_dir>/.torr-state/torrents/<ih>.state`
+/// so crashes and restarts automatically resume active transfers.
+pub fn save_torrent_state(
+    download_dir: str,
+    info_hash_hex: str,
+    name: str,
+    stream_mode: bool,
+    paused: bool,
+    private_flag: bool,
+    finished: bool,
+    added_at: str,
+    trackers: [str],
+) needs { std.sys.Fs } {
+    if download_dir.is_empty() || info_hash_hex.len() != 40u64 { return }
+    let tdir = std.path.join(std.path.join(download_dir, STATE_DIR), SESSION_DIR)
+    let _ = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { _ => false }
+    let path = std.path.join(tdir, "$info_hash_hex.state")
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"info_hash\":")
+    torr.sys.push_json_str(mut out, info_hash_hex)
+    out.push_str(",\"name\":")
+    torr.sys.push_json_str(mut out, name)
+    out.push_str(",\"stream_mode\":")
+    out.push_str(if stream_mode { "true" } else { "false" })
+    out.push_str(",\"paused\":")
+    out.push_str(if paused { "true" } else { "false" })
+    out.push_str(",\"private\":")
+    out.push_str(if private_flag { "true" } else { "false" })
+    out.push_str(",\"finished\":")
+    out.push_str(if finished { "true" } else { "false" })
+    out.push_str(",\"added_at\":")
+    torr.sys.push_json_str(mut out, added_at)
+    out.push_str(",\"trackers\":[")
+    for i in 0u64..trackers.len() {
+        if i > 0u64 { out.push_byte(',') }
+        torr.sys.push_json_str(mut out, trackers[i])
+    }
+    out.push_str("]}")
+    let _ = try { std.sys.Fs.write_atomic(path, out)?; true } catch { _ => false }
+}
+
+/// Persist resolved bencoded `info` dictionary bytes so restarts never need to re-fetch magnet metadata.
+pub fn save_torrent_info(download_dir: str, info_hash_hex: str, raw_info: [u8]) needs { std.sys.Fs } {
+    if download_dir.is_empty() || info_hash_hex.len() != 40u64 || raw_info.is_empty() { return }
+    let tdir = std.path.join(std.path.join(download_dir, STATE_DIR), SESSION_DIR)
+    let _ = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { _ => false }
+    let path = std.path.join(tdir, "$info_hash_hex.info")
+    let _ = try { std.sys.Fs.write_atomic(path, raw_info)?; true } catch { _ => false }
+}
+
+/// Remove persisted session state for a torrent (called on explicit `remove`).
+pub fn delete_torrent_state(download_dir: str, info_hash_hex: str) needs { std.sys.Fs } {
+    if download_dir.is_empty() || info_hash_hex.len() != 40u64 { return }
+    let tdir = std.path.join(std.path.join(download_dir, STATE_DIR), SESSION_DIR)
+    let _ = try { std.sys.Fs.remove(std.path.join(tdir, "$info_hash_hex.state"))?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.remove(std.path.join(tdir, "$info_hash_hex.info"))?; true } catch { _ => false }
+}
+
+/// Load all persisted session torrents from `<download_dir>/.torr-state/torrents/*.state`.
+pub fn load_saved_torrents(download_dir: str) -> Vec<SavedTorrent> needs { std.sys.Fs } {
+    let out: Vec<SavedTorrent> = []
+    let tdir = std.path.join(std.path.join(download_dir, STATE_DIR), SESSION_DIR)
+    let items = try { std.sys.Fs.list(tdir)? } catch { _ => return out }
+    for i in 0u64..items.len() {
+        let nm = items[i].name
+        if !nm.ends_with(".state") { continue }
+        let full = std.path.join(tdir, nm)
+        let raw = try { std.sys.Fs.read(full)? } catch { _ => continue }
+        let cur = std.json.Cursor.new(raw)
+        let ih = try { cur.field("info_hash")?.as_str()? } catch { _ => continue }
+        if ih.len() != 40u64 { continue }
+        let name = try { cur.field("name")?.as_str()? } catch { _ => ih.clone() }
+        let stream_mode = try { cur.field("stream_mode")?.as_bool()? } catch { _ => false }
+        let paused = try { cur.field("paused")?.as_bool()? } catch { _ => false }
+        let private_flag = try { cur.field("private")?.as_bool()? } catch { _ => false }
+        let finished = try { cur.field("finished")?.as_bool()? } catch { _ => false }
+        let added_at = try { cur.field("added_at")?.as_str()? } catch { _ => "" }
+        let trackers: Vec<str> = []
+        if try { Option<std.json.Cursor>.Some(cur.field("trackers")?) } catch { _ => Option<std.json.Cursor>.None } is .Some(tarr) {
+            let ti: u64 = 0u64
+            loop {
+                let tv = try { tarr.index(ti)?.as_str()? } catch { _ => break }
+                ti += 1u64
+                if !tv.is_empty() && !trackers.contains(tv) {
+                    trackers.push(move tv)
+                }
+            }
+        }
+        let info_path = std.path.join(tdir, "$ih.info")
+        let raw_info: Option<Vec<u8>> = try {
+            let bytes = std.sys.Fs.read(info_path)?
+            if bytes.is_empty() { Option<Vec<u8>>.None } else { Option<Vec<u8>>.Some(move bytes) }
+        } catch {
+            _ => Option<Vec<u8>>.None,
+        }
+        out.push(SavedTorrent {
+            info_hash_hex: move ih,
+            name: move name,
+            stream_mode,
+            paused,
+            private_flag,
+            finished,
+            added_at: move added_at,
+            trackers: move trackers,
+            raw_info: move raw_info,
+        })
+    }
+    out
+}
+
 priv struct DirScan {
     pub total: u64
+    pub allocated: u64
     pub file_count: u64
     pub vid_b: u64
     pub aud_b: u64
@@ -70,7 +264,7 @@ priv struct DirScan {
     pub best_any_sz: u64
 }
 
-priv fn dir_scan_recursive(dir: str, mut acc: DirScan) needs { std.sys.Fs } {
+priv fn dir_scan_recursive(dir: str, mut acc: DirScan) needs { std.sys.Fs, torr.sys.OsExt } {
     let items = try { std.sys.Fs.list(dir)? } catch { _ => return }
     for i in 0u64..items.len() {
         let nm = items[i].name
@@ -79,7 +273,9 @@ priv fn dir_scan_recursive(dir: str, mut acc: DirScan) needs { std.sys.Fs } {
         let st = try { std.sys.Fs.lstat(full)? } catch { _ => continue }
         if st.kind == .File {
             let sz = st.len
+            let alloc = std.num.min(sz, torr.sys.file_allocated_bytes(full))
             acc.total += sz
+            acc.allocated += alloc
             acc.file_count += 1u64
             if sz > acc.best_any_sz || acc.best_any.is_empty() {
                 acc.best_any_sz = sz
@@ -120,7 +316,8 @@ priv fn dir_scan_recursive(dir: str, mut acc: DirScan) needs { std.sys.Fs } {
 }
 
 /// Scan `<download_dir>` for torrent folders `<slug>-<hash8>` and classify content type.
-pub fn scan_library(download_dir: str) -> Vec<CatalogEntry> needs { std.sys.Fs } {
+/// Respects `.torr-complete` / `.torr-incomplete` markers and detects sparse pre-allocated files via `st_blocks`.
+pub fn scan_library(download_dir: str) -> Vec<CatalogEntry> needs { std.sys.Fs, torr.sys.OsExt } {
     let entries: Vec<CatalogEntry> = []
     let items = try { std.sys.Fs.list(download_dir)? } catch { _ => return entries }
     for i in 0u64..items.len() {
@@ -134,7 +331,7 @@ pub fn scan_library(download_dir: str) -> Vec<CatalogEntry> needs { std.sys.Fs }
             continue
         }
         let acc = DirScan {
-            total: 0u64, file_count: 0u64,
+            total: 0u64, allocated: 0u64, file_count: 0u64,
             vid_b: 0u64, aud_b: 0u64, book_b: 0u64, comic_b: 0u64, img_b: 0u64, img_cnt: 0u64,
             best_vid: "", best_vid_sz: 0u64,
             first_aud: "", first_aud_name: "",
@@ -165,6 +362,17 @@ pub fn scan_library(download_dir: str) -> Vec<CatalogEntry> needs { std.sys.Fs }
         } else {
             name.clone()
         }
+        let has_incomp = std.sys.Fs.exists(std.path.join(full, INCOMPLETE_MARKER)) ?? false
+        let has_comp = std.sys.Fs.exists(std.path.join(full, COMPLETE_MARKER)) ?? false
+        let sparse_incomp = !has_comp && is_sparse_incomplete(acc.allocated, acc.total)
+        let completed = if has_incomp {
+            false
+        } else if has_comp {
+            true
+        } else {
+            !sparse_incomp
+        }
+        let dl_bytes = if completed { acc.total } else { std.num.min(acc.allocated, acc.total) }
         entries.push(CatalogEntry {
             info_hash: move ih,
             name: name.clone(),
@@ -174,8 +382,8 @@ pub fn scan_library(download_dir: str) -> Vec<CatalogEntry> needs { std.sys.Fs }
             format_label: move fmt_lbl,
             file_count: acc.file_count,
             total_bytes: acc.total,
-            downloaded_bytes: acc.total,
-            completed: true,
+            downloaded_bytes: dl_bytes,
+            completed,
             added_at: "",
         })
     }
@@ -189,6 +397,10 @@ pub fn catalog_revision(entries: [CatalogEntry]) -> str {
         buf.push_str(entries[i].info_hash)
         buf.push_byte(':')
         buf.push_u64(entries[i].total_bytes)
+        buf.push_byte(':')
+        buf.push_u64(entries[i].downloaded_bytes)
+        buf.push_byte(':')
+        buf.push_byte(if entries[i].completed { '1' } else { '0' })
         buf.push_byte('\n')
     }
     let h = std.crypto.sha1(buf)

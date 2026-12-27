@@ -239,8 +239,10 @@ pub fn handle_mcp_inproc(
         return .Some(push_rpc_ok(id_raw, wrap_tool_text("{\"ok\":true,\"info_hash\":\"${ih.to_hex()}\"}", false)))
     }
     if act == "library" {
-        let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
-        let entries = torr.catalog.scan_library(ddir)
+        let (ddir, snap) = std.sync.Shared.with_mutex(handle.shared, { mut st =>
+            (st.config.download_dir.clone(), st.snapshot.clone())
+        })
+        let entries = torr.http.scan_catalog_merged(ddir, snap)
         return .Some(push_rpc_ok(id_raw, wrap_tool_text(torr.catalog.render_catalog_json(ddir, entries), false)))
     }
     if act == "config" {
@@ -321,7 +323,7 @@ pub fn handle_mcp_inproc(
             out.push_str(torr.sys.format_f64_2(v))
         }
         out.push_byte('}')
-        match torr.http.exec_cast_control(out, handle, cast_state, want_cast_srv) {
+        match torr.http.exec_cast_control(out, ctx, handle, cast_state, want_cast_srv) {
             .Ok(j) => return .Some(push_rpc_ok(id_raw, wrap_tool_text(j, false))),
             .Err(e) => return .Some(push_rpc_ok(id_raw, wrap_tool_text(e, true))),
         }

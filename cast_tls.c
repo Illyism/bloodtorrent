@@ -37,9 +37,20 @@ static dispatch_queue_t g_cast_queue = NULL;
 static dispatch_queue_t cast_queue(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        g_cast_queue = dispatch_queue_create("ly.il.torr.cast.tls", DISPATCH_QUEUE_CONCURRENT);
+        // Network.framework requires a serial queue for nw_connection_set_queue
+        // and sec_protocol_options_set_verify_block; concurrent queues race
+        // BoringSSL/SecTrust teardown and trigger SIGTRAP in _dispatch_group_dispose.
+        g_cast_queue = dispatch_queue_create("ly.il.torr.cast.tls", DISPATCH_QUEUE_SERIAL);
     });
     return g_cast_queue;
+}
+
+static dispatch_queue_t cast_make_conn_queue(void) {
+    dispatch_queue_t q = dispatch_queue_create("ly.il.torr.cast.conn", DISPATCH_QUEUE_SERIAL);
+    if (q) return q;
+    q = cast_queue();
+    dispatch_retain(q);
+    return q;
 }
 
 typedef struct {
@@ -70,7 +81,7 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
     nw_endpoint_t endpoint = nw_endpoint_create_host(host, port_str);
     if (!endpoint) return -1;
 
-    dispatch_queue_t q = cast_queue();
+    dispatch_queue_t q = cast_make_conn_queue();
     nw_parameters_t params = nw_parameters_create_secure_tcp(
         ^(nw_protocol_options_t tls_options) {
             sec_protocol_options_t sec_opts = nw_tls_copy_sec_protocol_options(tls_options);
@@ -89,6 +100,7 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
         NW_PARAMETERS_DEFAULT_CONFIGURATION
     );
     if (!params) {
+        dispatch_release(q);
         nw_release(endpoint);
         return -1;
     }
@@ -96,10 +108,14 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
     nw_connection_t conn = nw_connection_create(endpoint, params);
     nw_release(endpoint);
     nw_release(params);
-    if (!conn) return -1;
+    if (!conn) {
+        dispatch_release(q);
+        return -1;
+    }
 
     CastConnectState *st = (CastConnectState *)calloc(1, sizeof(*st));
     if (!st) {
+        dispatch_release(q);
         nw_release(conn);
         return -1;
     }
@@ -107,6 +123,7 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
     st->refs = 2; // caller + state handler (released on nw_connection_state_cancelled)
 
     nw_connection_set_queue(conn, q);
+    dispatch_release(q);
     nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
         (void)error;
         if (state == nw_connection_state_ready) {
@@ -206,13 +223,27 @@ int32_t cast_local_network_check(const uint8_t *host_bytes, uint64_t host_len, u
     st->sem = dispatch_semaphore_create(0);
     st->refs = 2;
 
-    nw_connection_set_queue(conn, cast_queue());
+    dispatch_queue_t q = cast_make_conn_queue();
+    nw_connection_set_queue(conn, q);
+    dispatch_release(q);
     nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
         (void)error;
         if (state == nw_connection_state_ready) {
             if (__sync_bool_compare_and_swap(&st->signaled, 0, 1)) {
                 __sync_lock_test_and_set(&st->ready_state, 1);
                 dispatch_semaphore_signal(st->sem);
+            }
+        } else if (state == nw_connection_state_waiting) {
+            nw_path_t p = nw_connection_copy_current_path(conn);
+            if (p) {
+                if (nw_path_get_status(p) == nw_path_status_unsatisfied &&
+                    nw_path_get_unsatisfied_reason(p) == nw_path_unsatisfied_reason_local_network_denied) {
+                    if (__sync_bool_compare_and_swap(&st->signaled, 0, 1)) {
+                        __sync_lock_test_and_set(&st->ready_state, -2);
+                        dispatch_semaphore_signal(st->sem);
+                    }
+                }
+                nw_release(p);
             }
         } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
             if (__sync_bool_compare_and_swap(&st->signaled, 0, 1)) {
@@ -230,9 +261,9 @@ int32_t cast_local_network_check(const uint8_t *host_bytes, uint64_t host_len, u
     dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
     long timed_out = dispatch_semaphore_wait(st->sem, dl);
     int32_t rs = __sync_fetch_and_add(&st->ready_state, 0);
-    int32_t result = (rs == 1) ? 1 : -1;
+    int32_t result = (rs == 1) ? 1 : ((rs == -2) ? 0 : -1);
 
-    if (timed_out != 0 || rs != 1) {
+    if (result == -1 && (timed_out != 0 || rs != 1)) {
         nw_path_t path = nw_connection_copy_current_path(conn);
         if (path) {
             if (nw_path_get_status(path) == nw_path_status_unsatisfied &&
@@ -257,25 +288,63 @@ static nw_connection_t cast_get_conn(int32_t handle) {
     return conn;
 }
 
+typedef struct {
+    dispatch_semaphore_t sem;
+    int32_t refs;
+    int32_t ok;
+} CastSendState;
+
+static void cast_send_state_release(CastSendState *st) {
+    if (__sync_sub_and_fetch(&st->refs, 1) == 0) {
+        dispatch_release(st->sem);
+        free(st);
+    }
+}
+
+typedef struct {
+    dispatch_semaphore_t sem;
+    int32_t refs;
+    int32_t failed;
+    size_t copied;
+    size_t cap;
+    uint8_t *staging;
+} CastRecvState;
+
+static void cast_recv_state_release(CastRecvState *st) {
+    if (__sync_sub_and_fetch(&st->refs, 1) == 0) {
+        dispatch_release(st->sem);
+        free(st->staging);
+        free(st);
+    }
+}
+
 int32_t cast_tls_send(int32_t handle, const uint8_t *buf, uint64_t len, int32_t timeout_ms) {
     if (!buf || len == 0) return 0;
     nw_connection_t conn = cast_get_conn(handle);
     if (!conn) return -1;
     if (timeout_ms <= 0) timeout_ms = 5000;
 
-    dispatch_data_t data = dispatch_data_create(buf, (size_t)len, cast_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block int32_t ok = -1;
+    CastSendState *st = (CastSendState *)calloc(1, sizeof(*st));
+    if (!st) {
+        nw_release(conn);
+        return -1;
+    }
+    st->sem = dispatch_semaphore_create(0);
+    st->refs = 2;
+    st->ok = -1;
 
+    dispatch_data_t data = dispatch_data_create(buf, (size_t)len, cast_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     nw_connection_send(conn, data, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
-        ok = (error == NULL) ? 0 : -1;
-        dispatch_semaphore_signal(sem);
+        __sync_lock_test_and_set(&st->ok, (error == NULL) ? 0 : -1);
+        dispatch_semaphore_signal(st->sem);
+        cast_send_state_release(st);
     });
     dispatch_release(data);
 
     dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
-    long timed_out = dispatch_semaphore_wait(sem, dl);
-    dispatch_release(sem);
+    long timed_out = dispatch_semaphore_wait(st->sem, dl);
+    int32_t ok = (timed_out == 0) ? __sync_fetch_and_add(&st->ok, 0) : -1;
+    cast_send_state_release(st);
     nw_release(conn);
 
     return (timed_out == 0 && ok == 0) ? 0 : -1;
@@ -290,35 +359,56 @@ int32_t cast_tls_recv_exact(int32_t handle, uint8_t *buf, uint64_t len, int32_t 
     uint64_t got = 0;
     while (got < len) {
         uint32_t rem = (uint32_t)(len - got);
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block size_t copied = 0;
-        __block int32_t failed = 0;
+        CastRecvState *st = (CastRecvState *)calloc(1, sizeof(*st));
+        if (!st) {
+            nw_release(conn);
+            return -1;
+        }
+        st->staging = (uint8_t *)malloc((size_t)rem);
+        if (!st->staging) {
+            free(st);
+            nw_release(conn);
+            return -1;
+        }
+        st->sem = dispatch_semaphore_create(0);
+        st->refs = 2;
+        st->cap = (size_t)rem;
 
         nw_connection_receive(conn, rem, rem, ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
             (void)context;
             if (error != NULL) {
-                failed = 1;
+                st->failed = 1;
             } else if (content != NULL) {
                 dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
                     (void)region;
                     (void)offset;
                     size_t take = size;
-                    if (copied + take > rem) take = rem - copied;
+                    if (st->copied + take > st->cap) take = st->cap - st->copied;
                     if (take > 0) {
-                        memcpy(buf + got + copied, buffer, take);
-                        copied += take;
+                        memcpy(st->staging + st->copied, buffer, take);
+                        st->copied += take;
                     }
-                    return copied < rem;
+                    return st->copied < st->cap;
                 });
             } else if (is_complete) {
-                failed = 1;
+                st->failed = 1;
             }
-            dispatch_semaphore_signal(sem);
+            dispatch_semaphore_signal(st->sem);
+            cast_recv_state_release(st);
         });
 
         dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
-        long timed_out = dispatch_semaphore_wait(sem, dl);
-        dispatch_release(sem);
+        long timed_out = dispatch_semaphore_wait(st->sem, dl);
+        int32_t failed = 1;
+        size_t copied = 0;
+        if (timed_out == 0) {
+            failed = st->failed;
+            copied = st->copied;
+            if (!failed && copied > 0) {
+                memcpy(buf + got, st->staging, copied);
+            }
+        }
+        cast_recv_state_release(st);
 
         if (timed_out != 0 || failed || copied == 0) {
             nw_release(conn);
@@ -389,6 +479,18 @@ uint64_t cast_disk_free_bytes(const uint8_t *path_bytes, uint64_t path_len) {
     struct statvfs sv;
     if (statvfs(path, &sv) != 0) return 0;
     return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+}
+
+// Physical bytes allocated on disk for `path` via lstat st_blocks * 512 (detects sparse pre-allocated files!).
+uint64_t cast_file_allocated_bytes(const uint8_t *path_bytes, uint64_t path_len) {
+    if (!path_bytes || path_len == 0 || path_len >= 4095) return 0;
+    char path[4096];
+    memcpy(path, path_bytes, (size_t)path_len);
+    path[path_len] = '\0';
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (st.st_blocks <= 0) return 0;
+    return (uint64_t)st.st_blocks * 512ULL;
 }
 
 // --- Owner-only Unix domain socket IPC (0600, zero open localhost TCP ports!) ---

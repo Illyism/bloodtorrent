@@ -15,6 +15,22 @@ priv fn sat_sub(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { 0u64 }
 }
 
+@inline(always)
+priv fn safe_bps(bytes: u64, dt_ns: u64) -> u64 {
+    if bytes == 0u64 || dt_ns == 0u64 {
+        return 0u64
+    }
+    (bytes.to_f64() * 1_000_000_000.0 / dt_ns.to_f64()).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_udp_tx(base: u32, idx: u64) -> u32 {
+    let n = idx.to_u32()
+    let step_mix = ((n + 1u32) * 0x01010101u32) ^ (n << 16u32)
+    base ^ step_mix
+}
+
 /// Piece waiting to be assembled from 16 KiB blocks.
 pub struct InFlightPiece {
     pub piece: u32
@@ -176,6 +192,7 @@ pub struct SharedState {
 pub enum EngineCmd {
     AddTorrentBytes { data: Vec<u8>, stream_mode: bool, paused: bool, private_flag: bool }
     AddMagnet { magnet: torr.metainfo.Magnet, stream_mode: bool, paused: bool, private_flag: bool }
+    RestoreSaved { saved: torr.catalog.SavedTorrent }
     PeersDiscovered { info_hash: torr.sys.InfoHash, peers: Vec<torr.wire.CompactPeer> }
     Pause { info_hash: torr.sys.InfoHash }
     Resume { info_hash: torr.sys.InfoHash }
@@ -233,6 +250,7 @@ pub struct Torrent {
 pub struct Reactor {
     pub config: torr.config.Config
     pub loopback_only: bool
+    pub persist_session: bool
     pub peer_id: [u8; 20]
     pub listen_fd: i32
     pub listen_port: u16
@@ -372,7 +390,12 @@ priv fn peer_has_piece(p: Peer, piece: u32) -> bool {
 }
 
 priv fn peer_set_piece(mut p: Peer, piece: u32, num_pieces: u32) {
-    let need_bytes = ((num_pieces + 7u32) / 8u32).to_u64()
+    if piece >= 4_194_304u32 {
+        return
+    }
+    let eff_np = if num_pieces > piece { num_pieces.to_u64() } else { piece.to_u64() + 1u64 }
+    let capped_np = std.num.min(eff_np, 4_194_304u64)
+    let need_bytes = (capped_np + 7u64) / 8u64
     while p.bitfield.len() < need_bytes {
         p.bitfield.push(0u8)
     }
@@ -1011,14 +1034,16 @@ priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
 
         // Remaining head anchor pieces (stream_head_mib)
         let pl_u64 = piece_len.to_u64()
-        let head_pieces = if r.config.stream_head_mib > 0u64 {
-            ((r.config.stream_head_mib * 1024u64 * 1024u64 + pl_u64 - 1u64) / pl_u64).to_u32()
-        } else { 0u32 }
-        let tail_pieces = if r.config.stream_tail_mib > 0u64 {
-            ((r.config.stream_tail_mib * 1024u64 * 1024u64 + pl_u64 - 1u64) / pl_u64).to_u32()
-        } else { 0u32 }
+        let head_pieces_u64 = if r.config.stream_head_mib > 0u64 && pl_u64 > 0u64 {
+            let capped_mib = std.num.min(r.config.stream_head_mib, 1024u64)
+            (capped_mib * 1024u64 * 1024u64 + pl_u64 - 1u64) / pl_u64
+        } else { 0u64 }
+        let tail_pieces_u64 = if r.config.stream_tail_mib > 0u64 && pl_u64 > 0u64 {
+            let capped_mib = std.num.min(r.config.stream_tail_mib, 1024u64)
+            (capped_mib * 1024u64 * 1024u64 + pl_u64 - 1u64) / pl_u64
+        } else { 0u64 }
 
-        let head_end = std.num.min(f_first + head_pieces, f_last + 1u32)
+        let head_end = std.num.min(f_first.to_u64() + head_pieces_u64, std.num.min(f_last.to_u64() + 1u64, num_pieces.to_u64())).to_u32()
         for p in f_first..head_end {
             if budget == 0u64 { return }
             if !r.torrents[tidx].have_pieces[p.to_u64()] {
@@ -1026,8 +1051,15 @@ priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
                 budget -= used
             }
         }
-        let tail_start = if f_last >= tail_pieces { f_last + 1u32 - tail_pieces } else { f_first }
-        let tail_p = f_last
+        let tail_start_u64 = if tail_pieces_u64 > 0u64 && f_last.to_u64() + 1u64 > tail_pieces_u64 {
+            std.num.max(f_first.to_u64(), f_last.to_u64() + 1u64 - tail_pieces_u64)
+        } else if tail_pieces_u64 > 0u64 {
+            f_first.to_u64()
+        } else {
+            f_last.to_u64() + 1u64
+        }
+        let tail_start = std.num.min(tail_start_u64, num_pieces.to_u64()).to_u32()
+        let tail_p = std.num.min(f_last, if num_pieces > 0u32 { num_pieces - 1u32 } else { 0u32 })
         while tail_p >= tail_start && budget > 0u64 {
             if !r.torrents[tidx].have_pieces[tail_p.to_u64()] {
                 let used = request_blocks_from_piece(mut r, tidx, slot, tail_p, true, false, budget, now_ns)
@@ -1251,6 +1283,29 @@ priv fn submit_piece_for_verify(
     let _ = verify_tx.send(move job)
 }
 
+priv fn persist_torrent(r: Reactor, tidx: u64, write_info: bool) needs { std.sys.Fs } {
+    if !r.persist_session || tidx >= r.torrents.len() || !r.torrents[tidx].alive {
+        return
+    }
+    let hex = r.torrents[tidx].info_hash.to_hex()
+    torr.catalog.save_torrent_state(
+        r.config.download_dir,
+        hex,
+        r.torrents[tidx].name,
+        r.torrents[tidx].stream_mode,
+        r.torrents[tidx].paused,
+        r.torrents[tidx].private_flag,
+        r.torrents[tidx].finished,
+        r.torrents[tidx].added_at,
+        r.torrents[tidx].trackers,
+    )
+    if write_info {
+        if r.torrents[tidx].meta is .Some(m) {
+            torr.catalog.save_torrent_info(r.config.download_dir, hex, m.raw_info)
+        }
+    }
+}
+
 /// Handle a completed SHA-1 + pwrite result from a worker thread.
 priv fn on_verify_done(
     mut r: Reactor,
@@ -1259,7 +1314,7 @@ priv fn on_verify_done(
     mut waiters: Vec<PieceWaiter>,
     shared: std.sync.Shared<std.sync.Mutex<SharedState>>,
     now_ns: u64,
-) needs { std.sys.Poll, std.sys.Net } {
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Net } {
     recycle_piece_buf(mut r, move done.buf)
     let tidx_opt: Option<u64> = .None
     for i in 0u64..r.torrents.len() {
@@ -1302,6 +1357,11 @@ priv fn on_verify_done(
             if r.torrents[tidx].have_count == total_p {
                 r.torrents[tidx].finished = true
                 r.torrents[tidx].completed_ns = now_ns
+                match (r.torrents[tidx].disk, r.torrents[tidx].meta) {
+                    (.Some(d), .Some(m)) => torr.catalog.mark_folder_complete(d.folder, r.torrents[tidx].info_hash.to_hex(), m.total_length),
+                    _ => (),
+                }
+                persist_torrent(r, tidx, false)
             }
             // Immediately wake any HTTP stream reader waiting on this piece!
             notify_piece_waiters(r, mut waiters, shared, r.torrents[tidx].info_hash, done.piece)
@@ -1415,6 +1475,19 @@ priv fn attach_metadata(
     shared: std.sync.Shared<std.sync.Mutex<SharedState>>,
     now_ns: u64,
 ) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.os.Libc, torr.sys.OsExt } {
+    attach_metadata_ex(mut r, mut poll, tidx, move meta, false, mut waiters, shared, now_ns)
+}
+
+priv fn attach_metadata_ex(
+    mut r: Reactor,
+    mut poll: std.sys.Poller,
+    tidx: u64,
+    move meta: torr.metainfo.Metainfo,
+    trust_fast_complete: bool,
+    mut waiters: Vec<PieceWaiter>,
+    shared: std.sync.Shared<std.sync.Mutex<SharedState>>,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.os.Libc, torr.sys.OsExt } {
     if r.torrents[tidx].meta.is_some() {
         return
     }
@@ -1432,16 +1505,26 @@ priv fn attach_metadata(
             return
         },
     }
-    let have = torr.storage.verify_existing_pieces(meta, disk)
+    let np = meta.num_pieces
+    let fast_ok = trust_fast_complete && torr.storage.verify_complete_fast(meta, disk)
+    let have = if fast_ok {
+        Vec.filled<bool>(np.to_u64(), true)
+    } else {
+        torr.storage.verify_existing_pieces(meta, disk)
+    }
     let have_count: u32 = 0u32
     let vbytes: u64 = 0u64
-    for i in 0u64..have.len() {
-        if have[i] {
-            have_count += 1u32
-            vbytes += meta.piece_size(i.to_u32()).to_u64()
+    if fast_ok {
+        have_count = np
+        vbytes = meta.total_length
+    } else {
+        for i in 0u64..have.len() {
+            if have[i] {
+                have_count += 1u32
+                vbytes += meta.piece_size(i.to_u32()).to_u64()
+            }
         }
     }
-    let np = meta.num_pieces
     // Compute head/tail piece bounds of the main video file for streaming priority
     let f_first: u32 = 0u32
     let f_last: u32 = if np > 0u32 { np - 1u32 } else { 0u32 }
@@ -1450,6 +1533,12 @@ priv fn attach_metadata(
         let pl = meta.piece_length.to_u64()
         f_first = (mf.offset / pl).to_u32()
         f_last = if mf.size > 0u64 { ((mf.offset + mf.size - 1u64) / pl).to_u32() } else { f_first }
+    }
+    let is_complete = have_count == np && np > 0u32
+    if is_complete {
+        torr.catalog.mark_folder_complete(disk.folder, meta.info_hash.to_hex(), meta.total_length)
+    } else {
+        torr.catalog.mark_folder_incomplete(disk.folder, meta.info_hash.to_hex(), meta.total_length)
     }
     r.torrents[tidx].name = meta.name.clone()
     r.torrents[tidx].have_pieces = move have
@@ -1461,13 +1550,14 @@ priv fn attach_metadata(
     r.torrents[tidx].stream_file_last = f_last
     r.torrents[tidx].stream_cursor_piece = f_first
     r.torrents[tidx].metadata_ns = now_ns
-    if have_count == np && np > 0u32 {
+    if is_complete {
         r.torrents[tidx].finished = true
         r.torrents[tidx].completed_ns = now_ns
     }
     r.torrents[tidx].disk = .Some(move disk)
     r.torrents[tidx].meta = .Some(move meta)
     r.torrents[tidx].meta_dl = .None
+    persist_torrent(r, tidx, true)
 
     publish_snapshot(mut r, shared, now_ns)
     notify_piece_waiters(r, mut waiters, shared, r.torrents[tidx].info_hash, std.u32.MAX)
@@ -1507,7 +1597,7 @@ priv fn process_peer_inbox(
 
     // 1. Parse 68-byte BitTorrent handshake if not yet completed
     if !r.peers[slot].handshake_done {
-        if n - pos < torr.wire.HANDSHAKE_LEN {
+        if sat_sub(n, pos) < torr.wire.HANDSHAKE_LEN {
             return true
         }
         let .Some(hs) = torr.wire.parse_handshake(r.peers[slot].inbox.view_range(pos, pos + torr.wire.HANDSHAKE_LEN)) else {
@@ -1606,11 +1696,11 @@ priv fn process_peer_inbox(
             // Update per-peer EWMA throughput estimate every 150ms (smooths burst spikes!)
             let wdt = sat_sub(now_ns, r.peers[slot].win_start_ns)
             if wdt >= 150_000_000u64 {
-                let sample = r.peers[slot].win_bytes * 1_000_000_000u64 / wdt
+                let sample = safe_bps(r.peers[slot].win_bytes, wdt)
                 if r.peers[slot].est_bps == 0u64 {
                     r.peers[slot].est_bps = sample
                 } else {
-                    r.peers[slot].est_bps = (r.peers[slot].est_bps * 3u64 + sample) / 4u64
+                    r.peers[slot].est_bps = (r.peers[slot].est_bps / 4u64) * 3u64 + (sample / 4u64)
                 }
                 r.peers[slot].win_bytes = 0u64
                 r.peers[slot].win_start_ns = now_ns
@@ -1699,16 +1789,18 @@ priv fn process_peer_inbox(
         } else if msg_id == torr.wire.MSG_HAVE {
             if payload_len == 4u64 {
                 let piece = torr.sys.read_u32_be(r.peers[slot].inbox, payload_start)
-                let np = match r.torrents[tidx].meta {
-                    .Some(m) => m.num_pieces,
-                    .None => piece + 1u32,
+                let (valid_piece, np) = match r.torrents[tidx].meta {
+                    .Some(m) => (piece < m.num_pieces, m.num_pieces),
+                    .None => (piece < 1_048_576u32, if piece < 1_048_576u32 { piece + 1u32 } else { 0u32 }),
                 }
-                peer_set_piece(mut r.peers[slot], piece, np)
-                if !r.peers[slot].am_interested && !r.torrents[tidx].finished {
-                    torr.wire.write_simple(mut r.peers[slot].outbox, torr.wire.MSG_INTERESTED)
-                    r.peers[slot].am_interested = true
+                if valid_piece {
+                    peer_set_piece(mut r.peers[slot], piece, np)
+                    if !r.peers[slot].am_interested && !r.torrents[tidx].finished {
+                        torr.wire.write_simple(mut r.peers[slot].outbox, torr.wire.MSG_INTERESTED)
+                        r.peers[slot].am_interested = true
+                    }
+                    need_schedule = true
                 }
-                need_schedule = true
             }
         } else if msg_id == torr.wire.MSG_BITFIELD {
             r.peers[slot].bitfield = r.peers[slot].inbox.view_range(payload_start, payload_start + payload_len).to_vec()
@@ -1755,7 +1847,7 @@ priv fn process_peer_inbox(
                 let piece_idx = torr.sys.read_u32_be(r.peers[slot].inbox, payload_start)
                 let begin = torr.sys.read_u32_be(r.peers[slot].inbox, payload_start + 4u64)
                 let req_len = torr.sys.read_u32_be(r.peers[slot].inbox, payload_start + 8u64)
-                if req_len <= 131072u32 && piece_idx.to_u64() < r.torrents[tidx].have_pieces.len() && r.torrents[tidx].have_pieces[piece_idx.to_u64()] {
+                if req_len > 0u32 && req_len <= 131072u32 && piece_idx.to_u64() < r.torrents[tidx].have_pieces.len() && r.torrents[tidx].have_pieces[piece_idx.to_u64()] {
                     serve_upload_block(mut r, tidx, slot, piece_idx, begin, req_len)
                 }
             }
@@ -1852,32 +1944,41 @@ priv fn process_peer_inbox(
 }
 
 priv fn serve_upload_block(mut r: Reactor, tidx: u64, slot: u64, piece: u32, begin: u32, len: u32) needs { std.os.Libc } {
+    if len == 0u32 || len > 131072u32 {
+        return
+    }
     let block = std.bytes.Bytes.zeroed(len.to_u64())
     let ok = match (r.torrents[tidx].meta, r.torrents[tidx].disk) {
         (.Some(m), .Some(d)) => {
-            let pparts = m.piece_parts(piece)
-            let b_start = begin
-            let b_end = begin + len
-            let all_ok = true
-            for i in 0u64..pparts.len() {
-                let pp = pparts[i]
-                let p_end = pp.piece_offset + pp.len
-                if p_end <= b_start || pp.piece_offset >= b_end {
-                    continue
+            let p_sz = m.piece_size(piece).to_u64()
+            let b_start = begin.to_u64()
+            let b_end = b_start + len.to_u64()
+            if b_end > p_sz {
+                false
+            } else {
+                let pparts = m.piece_parts(piece)
+                let all_ok = true
+                for i in 0u64..pparts.len() {
+                    let pp = pparts[i]
+                    let p_start = pp.piece_offset.to_u64()
+                    let p_end = p_start + pp.len.to_u64()
+                    if p_end <= b_start || p_start >= b_end {
+                        continue
+                    }
+                    let from = if p_start > b_start { p_start } else { b_start }
+                    let to = if p_end < b_end { p_end } else { b_end }
+                    let fd = d.file_fds[pp.file_index]
+                    let foff = pp.file_offset + (from - p_start)
+                    let boff = from - b_start
+                    let rlen = to - from
+                    let got = torr.storage.pread_exact_raw(fd, mut block.slice_mut(boff, boff + rlen), foff)
+                    if got != rlen {
+                        all_ok = false
+                        break
+                    }
                 }
-                let from = if pp.piece_offset > b_start { pp.piece_offset } else { b_start }
-                let to = if p_end < b_end { p_end } else { b_end }
-                let fd = d.file_fds[pp.file_index]
-                let foff = pp.file_offset + (from - pp.piece_offset).to_u64()
-                let boff = (from - b_start).to_u64()
-                let rlen = (to - from).to_u64()
-                let got = torr.storage.pread_exact_raw(fd, mut block.slice_mut(boff, boff + rlen), foff)
-                if got != rlen {
-                    all_ok = false
-                    break
-                }
+                all_ok
             }
-            all_ok
         },
         _ => false,
     }
@@ -1927,6 +2028,10 @@ priv fn accept_metadata_piece(mut r: Reactor, tidx: u64, piece: u32, total_size:
         return .None
     }
     let off = piece.to_u64() * torr.wire.METADATA_PIECE_SIZE
+    if off >= md.total_size {
+        r.torrents[tidx].meta_dl = .Some(move md)
+        return .None
+    }
     let expected = std.num.min(torr.wire.METADATA_PIECE_SIZE, md.total_size - off)
     if chunk.len() != expected {
         r.torrents[tidx].meta_dl = .Some(move md)
@@ -1964,7 +2069,7 @@ priv fn spawn_discovery(
     let trackers = r.torrents[tidx].trackers.clone()
     let priv_flag = r.torrents[tidx].private_flag
     let left = match r.torrents[tidx].meta {
-        .Some(m) => m.total_length - r.torrents[tidx].verified_bytes,
+        .Some(m) => sat_sub(m.total_length, r.torrents[tidx].verified_bytes),
         .None => 1u64,
     }
     let req = DiscoveryReq {
@@ -2033,8 +2138,7 @@ priv fn run_udp_trackers_streaming(
     for i in 0u64..udp_urls.len() {
         let .Some(u) = torr.sys.parse_url(udp_urls[i]) else { continue }
         let .Some(ip) = torr.tracker.resolve_v4(u.host, loopback_only) else { continue }
-        let step_mix = ((i.to_u32() + 1u32) * 0x01010101u32) ^ (i.to_u32() << 16u32)
-        let tx1 = base_tx ^ step_mix
+        let tx1 = mix_udp_tx(base_tx, i)
         let tx2 = tx1 ^ 0x13579BDFu32
         let pkt = torr.tracker.build_udp_connect(tx1)
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), u.port)
@@ -2335,7 +2439,7 @@ pub fn publish_snapshot(
         }
         let sdt = sat_sub(now_ns, r.torrents[i].speed_win_ns)
         if sdt >= 250_000_000u64 {
-            r.torrents[i].download_bps = r.torrents[i].speed_win_bytes * 1_000_000_000u64 / sdt
+            r.torrents[i].download_bps = safe_bps(r.torrents[i].speed_win_bytes, sdt)
             r.torrents[i].speed_win_bytes = 0u64
             r.torrents[i].speed_win_ns = now_ns
         }
@@ -2517,7 +2621,10 @@ priv fn handle_cmd(
             let meta = try { torr.metainfo.parse_torrent(data)? } catch { _ => return }
             let ih = meta.info_hash
             if find_torrent_by_hash(r, ih) is .Some(existing) {
-                if stream_mode { r.torrents[existing].stream_mode = true }
+                if stream_mode && !r.torrents[existing].stream_mode {
+                    r.torrents[existing].stream_mode = true
+                    persist_torrent(r, existing, false)
+                }
                 publish_snapshot(mut r, shared, now_ns)
                 return
             }
@@ -2585,11 +2692,19 @@ priv fn handle_cmd(
             ensure_bt_listener(mut r, mut poll)
             let ih = magnet.info_hash
             if find_torrent_by_hash(r, ih) is .Some(existing) {
-                if stream_mode { r.torrents[existing].stream_mode = true }
+                let changed = false
+                if stream_mode && !r.torrents[existing].stream_mode {
+                    r.torrents[existing].stream_mode = true
+                    changed = true
+                }
                 for i in 0u64..magnet.trackers.len() {
                     if !r.torrents[existing].trackers.contains(magnet.trackers[i]) {
                         r.torrents[existing].trackers.push(magnet.trackers[i].clone())
+                        changed = true
                     }
+                }
+                if changed {
+                    persist_torrent(r, existing, false)
                 }
                 spawn_discovery(r, existing, disc_tx)
                 publish_snapshot(mut r, shared, now_ns)
@@ -2662,8 +2777,88 @@ priv fn handle_cmd(
                     }
                 }
             }
+            persist_torrent(r, tidx, false)
             publish_snapshot(mut r, shared, now_ns)
             if !paused {
+                spawn_discovery(r, tidx, disc_tx)
+            }
+        },
+        .RestoreSaved { saved } => {
+            let .Some(ih) = torr.sys.InfoHash.from_hex(saved.info_hash_hex) else { return }
+            if find_torrent_by_hash(r, ih).is_some() {
+                return
+            }
+            ensure_bt_listener(mut r, mut poll)
+            let trackers = saved.trackers.clone()
+            if !saved.private_flag && r.config.auto_inject_trackers && !r.loopback_only {
+                for i in 0u64..r.config.extra_trackers.len() {
+                    if !trackers.contains(r.config.extra_trackers[i]) {
+                        trackers.push(r.config.extra_trackers[i].clone())
+                    }
+                }
+            }
+            let tid = r.next_torrent_id
+            r.next_torrent_id += 1u64
+            let tidx = r.torrents.len()
+            let added_at = if saved.added_at.is_empty() { torr.sys.now_rfc3339() } else { saved.added_at.clone() }
+            let tname = if saved.name.is_empty() { saved.info_hash_hex.clone() } else { saved.name.clone() }
+            r.torrents.push(Torrent {
+                id: tid,
+                alive: true,
+                info_hash: ih,
+                name: move tname,
+                meta: .None,
+                disk: .None,
+                meta_dl: .None,
+                trackers: trackers.clone(),
+                known_peers: [],
+                dialed_peers: Set.new(),
+                banned_peers: Set.new(),
+                have_pieces: [],
+                exclusive_only: [],
+                have_count: 0u32,
+                in_flight_slot: [],
+                in_flight: [],
+                next_bulk_piece: 0u32,
+                active_in_flight: 0u32,
+                urgent_pieces: [],
+                stream_cursor_piece: 0u32,
+                stream_file_first: 0u32,
+                stream_file_last: 0u32,
+                stream_mode: saved.stream_mode,
+                paused: saved.paused,
+                finished: false,
+                private_flag: saved.private_flag,
+                error: .None,
+                added_at: move added_at,
+                added_ns: now_ns,
+                metadata_ns: 0u64,
+                first_byte_ns: 0u64,
+                completed_ns: 0u64,
+                downloaded_raw_bytes: 0u64,
+                verified_bytes: 0u64,
+                uploaded_bytes: 0u64,
+                speed_win_bytes: 0u64,
+                speed_win_ns: now_ns,
+                download_bps: 0u64,
+                upload_bps: 0u64,
+                dead_peers: 0u32,
+                last_announce_ns: now_ns,
+            })
+            if saved.raw_info is .Some(raw_info) {
+                let parsed: Option<torr.metainfo.Metainfo> = try {
+                    Option<torr.metainfo.Metainfo>.Some(torr.metainfo.parse_info_dict(move raw_info, move trackers)?)
+                } catch {
+                    _ => Option<torr.metainfo.Metainfo>.None,
+                }
+                if parsed is .Some(meta) {
+                    if meta.info_hash == ih {
+                        attach_metadata_ex(mut r, mut poll, tidx, move meta, saved.finished, mut waiters, shared, now_ns)
+                    }
+                }
+            }
+            publish_snapshot(mut r, shared, now_ns)
+            if !r.torrents[tidx].paused && !r.torrents[tidx].finished {
                 spawn_discovery(r, tidx, disc_tx)
             }
         },
@@ -2680,8 +2875,12 @@ priv fn handle_cmd(
         },
         .StreamUrgent { info_hash, file_index, urgent_start, urgent_end, cursor_piece } => {
             if find_torrent_by_hash(r, info_hash) is .Some(tidx) {
+                let flipped = !r.torrents[tidx].stream_mode
                 r.torrents[tidx].stream_mode = true
                 r.torrents[tidx].stream_cursor_piece = cursor_piece
+                if flipped {
+                    persist_torrent(r, tidx, false)
+                }
                 // Update main file bounds if caller plays a specific file index
                 if r.torrents[tidx].meta is .Some(m) {
                     if file_index < m.files.len() {
@@ -2718,6 +2917,7 @@ priv fn handle_cmd(
                         close_peer(mut r, mut poll, s)
                     }
                 }
+                persist_torrent(r, tidx, false)
                 publish_snapshot(mut r, shared, now_ns)
             }
         },
@@ -2730,6 +2930,7 @@ priv fn handle_cmd(
                 for i in 0u64..kps.len() {
                     dial_peer(mut r, mut poll, tidx, kps[i])
                 }
+                persist_torrent(r, tidx, false)
                 spawn_discovery(r, tidx, disc_tx)
                 publish_snapshot(mut r, shared, now_ns)
             }
@@ -2759,10 +2960,22 @@ priv fn handle_cmd(
                             }
                         }
                     }
+                    let is_fin = hc == have.len().to_u32() && hc > 0u32
                     r.torrents[tidx].have_count = hc
                     r.torrents[tidx].verified_bytes = vb
-                    r.torrents[tidx].finished = hc == have.len().to_u32() && hc > 0u32
+                    r.torrents[tidx].finished = is_fin
                     r.torrents[tidx].have_pieces = move have
+                    match (r.torrents[tidx].disk, r.torrents[tidx].meta) {
+                        (.Some(d), .Some(m)) => {
+                            if is_fin {
+                                torr.catalog.mark_folder_complete(d.folder, r.torrents[tidx].info_hash.to_hex(), m.total_length)
+                            } else {
+                                torr.catalog.mark_folder_incomplete(d.folder, r.torrents[tidx].info_hash.to_hex(), m.total_length)
+                            }
+                        },
+                        _ => (),
+                    }
+                    persist_torrent(r, tidx, false)
                     publish_snapshot(mut r, shared, now_ns)
                 }
             }
@@ -2774,6 +2987,7 @@ priv fn handle_cmd(
                         close_peer(mut r, mut poll, s)
                     }
                 }
+                let ih_hex = r.torrents[tidx].info_hash.to_hex()
                 let taken_d = std.mem.replace(mut r.torrents[tidx].disk, .None)
                 let folder = match taken_d {
                     .Some(d) => {
@@ -2787,6 +3001,9 @@ priv fn handle_cmd(
                     if !torr.sys.trash_path(folder) {
                         let _ = try { std.sys.Fs.remove_tree(folder)?; true } catch { _ => false }
                     }
+                }
+                if r.persist_session {
+                    torr.catalog.delete_torrent_state(r.config.download_dir, ih_hex)
                 }
                 r.torrents[tidx].alive = false
                 r.torrents[tidx].disk = .None
@@ -2898,8 +3115,8 @@ pub fn run_reactor_loop(
                 publish_snapshot(mut r, shared, now_ns)
             }
             // Timeout stale connecting or silent peers, and keep WAN swarms healthy!
-            let conn_to = r.config.peer_connect_timeout_ms * 1_000_000u64
-            let rw_to = r.config.peer_read_write_timeout_ms * 1_000_000u64
+            let conn_to = std.num.min(r.config.peer_connect_timeout_ms, 3_600_000u64) * 1_000_000u64
+            let rw_to = std.num.min(r.config.peer_read_write_timeout_ms, 3_600_000u64) * 1_000_000u64
             let closed_any = false
             for s in 0u64..r.peers.len() {
                 if !r.peers[s].alive {
@@ -3066,7 +3283,7 @@ priv fn read_peer_socket(mut r: Reactor, slot: u64, now_ns: u64) -> bool needs {
         }
         got_any = true
         // Drain up to 256 KiB of unread data per kqueue tick
-        if r.peers[slot].inbox.len() - r.peers[slot].inbox_pos >= RECV_CHUNK {
+        if sat_sub(r.peers[slot].inbox.len(), r.peers[slot].inbox_pos) >= RECV_CHUNK {
             break true
         }
     }
@@ -3224,6 +3441,7 @@ pub fn run_bench_worker(config: torr.config.Config, source: str) -> str needs { 
     let reactor = Reactor {
         config: config.clone(),
         loopback_only: true,
+        persist_session: false,
         peer_id,
         listen_fd: lfd,
         listen_port: lport,

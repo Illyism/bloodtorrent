@@ -40,6 +40,7 @@ pub shareable extern service OsExt {
     fn cast_local_network_check(host: [u8], port: u16, timeout_ms: i32) -> i32 = "cast_local_network_check"
     fn cast_local_ipv4_for(peer_ip: [u8], mut out_buf: [u8]) -> i32 = "cast_local_ipv4_for"
     fn cast_disk_free_bytes(path: [u8]) -> u64 = "cast_disk_free_bytes"
+    fn cast_file_allocated_bytes(path: [u8]) -> u64 = "cast_file_allocated_bytes"
     fn cast_discover_json(mut out_buf: [u8], timeout_ms: i32) -> i32 = "cast_discover_json"
     fn unix_listen(path: [u8]) -> i32 = "unix_listen"
     fn unix_accept_nb(lfd: i32) -> i32 = "unix_accept_nb"
@@ -78,6 +79,12 @@ pub fn discover_cast_devices_json(timeout_ms: i32) -> str needs { OsExt } {
 pub fn disk_free_bytes(path: str) -> u64 needs { OsExt } {
     let raw: [u8] = path
     OsExt.cast_disk_free_bytes(raw)
+}
+
+/// Physical bytes allocated on disk for `path` (`st_blocks * 512`), used to detect sparse unfinished files.
+pub fn file_allocated_bytes(path: str) -> u64 needs { OsExt } {
+    let raw: [u8] = path
+    OsExt.cast_file_allocated_bytes(raw)
 }
 
 /// Determine this machine's local LAN IPv4 address routing to `peer_ip` (sends zero packets).

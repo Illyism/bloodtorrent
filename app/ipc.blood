@@ -241,6 +241,55 @@ pub fn call(sock_path: str, method: str, path: str, body: Option<str>) -> Option
     .Some((code, slice_to_str(rr2[he..bend])))
 }
 
+/// Binary-safe Unix domain socket GET (returns raw unmodified bytes, e.g. 240x135 RGBA8 preview thumbnails).
+pub fn call_bytes(sock_path: str, method: str, path: str) -> Option<(u16, Vec<u8>)> needs { std.sys.Net, std.os.Libc, IpcBridge } {
+    let pbytes: [u8] = sock_path
+    let raw_fd = IpcBridge.unix_connect(pbytes)
+    if raw_fd < 0i32 { return .None }
+    let fd = std.os.from_raw(raw_fd)
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    req.push_str(method)
+    req.push_byte(' ')
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    let req_raw: [u8] = req
+    let _ = try { std.sys.Net.send(fd, req_raw)?; true } catch { _ => return .None }
+
+    let resp = std.bytes.Bytes.with_capacity(140000u64)
+    let hdr_end_opt: Option<u64> = .None
+    let cl_opt: Option<u64> = .None
+    let reads: u64 = 0u64
+    while reads < 1024u64 {
+        reads += 1u64
+        let n = try { std.bytes.Bytes.read_from_borrowed_fd_upto(mut resp, fd.borrow(), 65536u64)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+        if hdr_end_opt.is_none() {
+            if find_header_end(resp) is .Some(he) {
+                hdr_end_opt = .Some(he)
+                let rr: [u8] = resp
+                cl_opt = parse_content_length(slice_to_str(rr[0..he]))
+            }
+        }
+        if hdr_end_opt is .Some(he) && cl_opt is .Some(cl) {
+            if resp.len() >= he + cl { break }
+        }
+        if resp.len() > 2_097_152u64 { break }
+    }
+    let .Some(he) = hdr_end_opt else { return .None }
+    let rr2: [u8] = resp
+    let hstr = slice_to_str(rr2[0..he])
+    let parts = hstr.split("\r\n")[0].split(" ")
+    let code: u16 = if parts.len() >= 2u64 {
+        (try { std.num.parse_u64(parts[1])? } catch { _ => 0u64 }).to_u16()
+    } else { 0u16 }
+    let bend = if cl_opt is .Some(cl) && he + cl <= rr2.len() { he + cl } else { rr2.len() }
+    let out = Vec.with_capacity<u8>(bend - he)
+    for i in he..bend { out.push(rr2[i]) }
+    .Some((code, move out))
+}
+
 pub fn spawn_daemon(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let cands: Vec<str> = []
     cands.push("/Applications/BloodTorrent.app/Contents/MacOS/bloodtorrent-cli")

@@ -117,6 +117,11 @@ pub fn open_torrent_disk(download_dir: str, meta: torr.metainfo.Metainfo) -> Tor
     std.sys.Fs.make_dir_all(download_dir)?
     let folder = torrent_folder(download_dir, meta)
     std.sys.Fs.make_dir_all(folder)?
+    // Write `.torr-incomplete` BEFORE pre-allocating sparse files via `ftruncate` so a crash
+    // immediately after allocation never lets `catalog` mistake zero-filled sparse files for complete!
+    if !(std.sys.Fs.exists(std.path.join(folder, torr.catalog.COMPLETE_MARKER)) ?? false) {
+        torr.catalog.mark_folder_incomplete(folder, meta.info_hash.to_hex(), meta.total_length)
+    }
 
     let file_fds: Vec<i32> = []
     let file_paths: Vec<str> = []
@@ -169,6 +174,33 @@ pub fn close_torrent_disk(mut disk: TorrentDisk) needs { std.sys.Fs } {
             disk.file_fds[i] = -1i32
         }
     }
+}
+
+/// Fast check used ONLY when restoring a previously-finished torrent from session state:
+/// verifies `.torr-complete` is present and every non-padding file matches exact size without sparse holes.
+pub fn verify_complete_fast(meta: torr.metainfo.Metainfo, disk: TorrentDisk) -> bool needs { std.sys.Fs, torr.sys.OsExt } {
+    if meta.num_pieces == 0u32 {
+        return false
+    }
+    if !(std.sys.Fs.exists(std.path.join(disk.folder, torr.catalog.COMPLETE_MARKER)) ?? false) {
+        return false
+    }
+    if (std.sys.Fs.exists(std.path.join(disk.folder, torr.catalog.INCOMPLETE_MARKER)) ?? false) {
+        return false
+    }
+    for i in 0u64..meta.files.len() {
+        let fe = meta.files[i]
+        if fe.padding { continue }
+        if i >= disk.file_paths.len() { return false }
+        let fp = disk.file_paths[i]
+        let st = try { std.sys.Fs.lstat(fp)? } catch { _ => return false }
+        if st.kind != .File || st.len != fe.size { return false }
+        let alloc = std.num.min(fe.size, torr.sys.file_allocated_bytes(fp))
+        if torr.catalog.is_sparse_incomplete(alloc, fe.size) {
+            return false
+        }
+    }
+    true
 }
 
 /// Verify pieces already present on disk (called only when `had_existing_data == true` or on `recheck`).
