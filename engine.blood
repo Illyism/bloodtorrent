@@ -37,6 +37,8 @@ pub struct InFlightPiece {
     pub piece_len: u32
     pub num_blocks: u32
     pub block_state: Vec<u8> // 0=free, 1=requested, 2=received
+    pub block_req_ns: Vec<u64> // timestamp of last request/hedge per block
+    pub block_hedges: Vec<u8> // number of overdue hedged copies issued per block
     pub next_block: u32
     pub missing_blocks: u32
     pub buf: std.bytes.Bytes
@@ -787,18 +789,12 @@ priv fn effective_window(r: Reactor, tidx: u64, slot: u64) -> u64 {
         return cfg_win
     }
     let bps = r.peers[slot].est_bps
-    if bps > 20_000_000u64 {
-        // Fast unthrottled peer (>20 MiB/s sustained): ramp to full stream window
-        return cfg_win
-    }
     if bps == 0u64 {
-        // Cold start: 4 blocks (64 KiB) per peer keeps pipe 100% full at 2 MiB/s with minimal HoL on seek!
-        return std.num.min(4u64, cfg_win)
+        return std.num.min(16u64, cfg_win)
     }
-    // Tight BDP window (~24-32ms of blocks = 4..6 blocks at 2 MiB/s) for near-zero seek HoL latency
-    let bdp_blocks = bps / 524288u64
-    let clamped = std.num.clamp(bdp_blocks, 4u64, 6u64)
-    std.num.min(clamped, cfg_win)
+    // Scale pipeline dynamically to ~500ms of peer throughput (16 KiB blocks), floored at 16 for responsive seeks
+    let bdp_blocks = bps / 32768u64
+    std.num.clamp(bdp_blocks, std.num.min(16u64, cfg_win), cfg_win)
 }
 
 /// Ensure an `InFlightPiece` slot exists for `piece`, borrowing a pooled buffer.
@@ -838,9 +834,15 @@ priv fn ensure_in_flight(mut r: Reactor, tidx: u64, piece: u32, owner_peer: u64)
             r.torrents[tidx].in_flight[i].num_blocks = nblocks
             let nb = nblocks.to_u64()
             if r.torrents[tidx].in_flight[i].block_state.len() == nb {
-                for j in 0u64..nb { r.torrents[tidx].in_flight[i].block_state[j] = 0u8 }
+                for j in 0u64..nb {
+                    r.torrents[tidx].in_flight[i].block_state[j] = 0u8
+                    r.torrents[tidx].in_flight[i].block_req_ns[j] = 0u64
+                    r.torrents[tidx].in_flight[i].block_hedges[j] = 0u8
+                }
             } else {
                 r.torrents[tidx].in_flight[i].block_state = Vec.filled<u8>(nb, 0u8)
+                r.torrents[tidx].in_flight[i].block_req_ns = Vec.filled<u64>(nb, 0u64)
+                r.torrents[tidx].in_flight[i].block_hedges = Vec.filled<u8>(nb, 0u8)
             }
             r.torrents[tidx].in_flight[i].next_block = 0u32
             r.torrents[tidx].in_flight[i].missing_blocks = nblocks
@@ -859,6 +861,8 @@ priv fn ensure_in_flight(mut r: Reactor, tidx: u64, piece: u32, owner_peer: u64)
                 piece_len: plen,
                 num_blocks: nblocks,
                 block_state: Vec.filled<u8>(nblocks.to_u64(), 0u8),
+                block_req_ns: Vec.filled<u64>(nblocks.to_u64(), 0u64),
+                block_hedges: Vec.filled<u8>(nblocks.to_u64(), 0u8),
                 next_block: 0u32,
                 missing_blocks: nblocks,
                 buf: move buf,
@@ -926,6 +930,8 @@ priv fn request_blocks_from_piece(
             let rem = piece_len - begin
             let blen = if rem < torr.metainfo.BLOCK_LEN { rem } else { torr.metainfo.BLOCK_LEN }
             r.torrents[tidx].in_flight[islot].block_state[bu] = 1u8
+            r.torrents[tidx].in_flight[islot].block_req_ns[bu] = now_ns
+            r.torrents[tidx].in_flight[islot].block_hedges[bu] = 0u8
             torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
             r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
             issued += 1u64
@@ -947,9 +953,40 @@ priv fn request_blocks_from_piece(
                 let rem = piece_len - begin
                 let blen = if rem < torr.metainfo.BLOCK_LEN { rem } else { torr.metainfo.BLOCK_LEN }
                 r.torrents[tidx].in_flight[islot].block_state[bu] = 1u8
+                r.torrents[tidx].in_flight[islot].block_req_ns[bu] = now_ns
+                r.torrents[tidx].in_flight[islot].block_hedges[bu] = 0u8
                 torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
                 r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
                 issued += 1u64
+            }
+        }
+    }
+    // Straggler-proof overdue block hedging for urgent & near-cursor streaming pieces:
+    // if a requested block has not arrived after 400ms * 2^hedges, dual-request it from another peer!
+    if allow_hedge && !excl && issued < budget {
+        let overdue_cap = std.num.min(budget - issued, 4u64)
+        let overdue_sent: u64 = 0u64
+        for hb in 0u32..nblocks {
+            if overdue_sent >= overdue_cap { break }
+            let bu = hb.to_u64()
+            if r.torrents[tidx].in_flight[islot].block_state[bu] == 1u8 {
+                let hedges = r.torrents[tidx].in_flight[islot].block_hedges[bu]
+                if hedges >= 3u8 { continue }
+                let wait_ns = 400_000_000u64 << hedges.to_u64()
+                let req_ns = r.torrents[tidx].in_flight[islot].block_req_ns[bu]
+                if req_ns > 0u64 && sat_sub(now_ns, req_ns) >= wait_ns {
+                    let begin = hb * torr.metainfo.BLOCK_LEN
+                    if !peer_has_in_flight(r.peers[slot], piece, begin) {
+                        let rem = piece_len - begin
+                        let blen = if rem < torr.metainfo.BLOCK_LEN { rem } else { torr.metainfo.BLOCK_LEN }
+                        r.torrents[tidx].in_flight[islot].block_req_ns[bu] = now_ns
+                        r.torrents[tidx].in_flight[islot].block_hedges[bu] = hedges + 1u8
+                        torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
+                        r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
+                        issued += 1u64
+                        overdue_sent += 1u64
+                    }
+                }
             }
         }
     }
@@ -968,6 +1005,7 @@ priv fn request_blocks_from_piece(
                 if !peer_has_in_flight(r.peers[slot], piece, begin) {
                     let rem = piece_len - begin
                     let blen = if rem < torr.metainfo.BLOCK_LEN { rem } else { torr.metainfo.BLOCK_LEN }
+                    r.torrents[tidx].in_flight[islot].block_req_ns[bu] = now_ns
                     torr.wire.write_request(mut r.peers[slot].outbox, piece, begin, blen)
                     r.peers[slot].in_flight_reqs.push(InFlightReq { piece, begin, len: blen, sent_ns: now_ns })
                     issued += 1u64
@@ -1070,12 +1108,15 @@ priv fn fill_peer_requests(mut r: Reactor, tidx: u64, slot: u64, now_ns: u64) {
         }
         if budget == 0u64 { return }
 
-        // Sequential readahead from stream cursor, then rest of torrent
+        // Sequential readahead from stream cursor (hedging the next 4 missing pieces to eliminate stragglers!), then rest of torrent
         let cur_p = r.torrents[tidx].stream_cursor_piece
+        let missing_seen: u64 = 0u64
         for p in cur_p..num_pieces {
             if budget == 0u64 { return }
             if !r.torrents[tidx].have_pieces[p.to_u64()] {
-                let used = request_blocks_from_piece(mut r, tidx, slot, p, true, false, budget, now_ns)
+                let near_hedge = missing_seen < 4u64
+                missing_seen += 1u64
+                let used = request_blocks_from_piece(mut r, tidx, slot, p, true, near_hedge, budget, now_ns)
                 budget -= used
             }
         }
@@ -1307,6 +1348,25 @@ priv fn persist_torrent(r: Reactor, tidx: u64, write_info: bool) needs { std.sys
 }
 
 /// Handle a completed SHA-1 + pwrite result from a worker thread.
+/// Release pooled piece buffers back to the OS when no torrent is actively downloading.
+priv fn trim_idle_piece_bufs(mut r: Reactor) {
+    let any_downloading = false
+    for i in 0u64..r.torrents.len() {
+        if r.torrents[i].alive && !r.torrents[i].paused && !r.torrents[i].finished {
+            any_downloading = true
+            break
+        }
+    }
+    if !any_downloading {
+        r.free_bufs.clear()
+        for i in 0u64..r.torrents.len() {
+            if r.torrents[i].alive && r.torrents[i].finished && !r.torrents[i].in_flight.is_empty() {
+                r.torrents[i].in_flight.clear()
+            }
+        }
+    }
+}
+
 priv fn on_verify_done(
     mut r: Reactor,
     mut poll: std.sys.Poller,
@@ -1314,7 +1374,7 @@ priv fn on_verify_done(
     mut waiters: Vec<PieceWaiter>,
     shared: std.sync.Shared<std.sync.Mutex<SharedState>>,
     now_ns: u64,
-) needs { std.sys.Fs, std.sys.Poll, std.sys.Net } {
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, torr.sys.OsExt } {
     recycle_piece_buf(mut r, move done.buf)
     let tidx_opt: Option<u64> = .None
     for i in 0u64..r.torrents.len() {
@@ -1362,6 +1422,22 @@ priv fn on_verify_done(
                     _ => (),
                 }
                 persist_torrent(r, tidx, false)
+                trim_idle_piece_bufs(mut r)
+                if !r.loopback_only {
+                    if r.config.catalog_max_gb is .Some(max_gb) {
+                        if max_gb > 0u64 {
+                            let protected: Vec<str> = []
+                            for pi in 0u64..r.torrents.len() {
+                                if r.torrents[pi].alive {
+                                    if r.torrents[pi].disk is .Some(pd) {
+                                        protected.push(pd.folder.clone())
+                                    }
+                                }
+                            }
+                            let _ = torr.catalog.enforce_disk_budget(r.config.download_dir, max_gb, protected)
+                        }
+                    }
+                }
             }
             // Immediately wake any HTTP stream reader waiting on this piece!
             notify_piece_waiters(r, mut waiters, shared, r.torrents[tidx].info_hash, done.piece)
@@ -2892,16 +2968,46 @@ priv fn handle_cmd(
                 }
                 let added_new = false
                 let ups: Vec<u32> = []
+                // Include urgent_start..=urgent_end (up to 4 pieces) plus the immediately preceding piece
+                // so keyframe backward seeks never stall behind readahead!
                 let p = urgent_start
                 while p <= urgent_end && ups.len() < 4u64 {
                     if p.to_u64() < r.torrents[tidx].have_pieces.len() && !r.torrents[tidx].have_pieces[p.to_u64()] {
                         if !r.torrents[tidx].urgent_pieces.contains(p) {
                             added_new = true
                         }
-                        ups.push(p)
+                        if !ups.contains(p) { ups.push(p) }
                     }
                     if p == std.u32.MAX { break }
                     p += 1u32
+                }
+                if urgent_start > r.torrents[tidx].stream_file_first {
+                    let prev_p = urgent_start - 1u32
+                    if prev_p.to_u64() < r.torrents[tidx].have_pieces.len() && !r.torrents[tidx].have_pieces[prev_p.to_u64()] && !ups.contains(prev_p) {
+                        if !r.torrents[tidx].urgent_pieces.contains(prev_p) { added_new = true }
+                        ups.push(prev_p)
+                    }
+                }
+                // Preserve any piece actively waited on by another concurrent reader, plus recent missing urgent pieces (cap 16)
+                let keep_w = Vec.new_linear<PieceWaiter>()
+                while !waiters.is_empty() {
+                    let w = try { waiters.pop_linear()? } catch { _ => break }
+                    if ups.len() < 16u64 && w.info_hash == info_hash && w.piece != std.u32.MAX {
+                        let wp = w.piece
+                        if wp.to_u64() < r.torrents[tidx].have_pieces.len() && !r.torrents[tidx].have_pieces[wp.to_u64()] && !ups.contains(wp) {
+                            ups.push(wp)
+                        }
+                    }
+                    keep_w.push_linear(move w)
+                }
+                let old_w = std.mem.replace(mut waiters, move keep_w)
+                Vec.drain_with(move old_w, { move item => release_waiter(move item) })
+                for oi in 0u64..r.torrents[tidx].urgent_pieces.len() {
+                    if ups.len() >= 12u64 { break }
+                    let op = r.torrents[tidx].urgent_pieces[oi]
+                    if op.to_u64() < r.torrents[tidx].have_pieces.len() && !r.torrents[tidx].have_pieces[op.to_u64()] && !ups.contains(op) {
+                        ups.push(op)
+                    }
                 }
                 r.torrents[tidx].urgent_pieces = move ups
                 if added_new {
@@ -3008,6 +3114,7 @@ priv fn handle_cmd(
                 r.torrents[tidx].alive = false
                 r.torrents[tidx].disk = .None
                 r.torrents[tidx].meta = .None
+                trim_idle_piece_bufs(mut r)
                 publish_snapshot(mut r, shared, now_ns)
             }
         },
@@ -3134,6 +3241,21 @@ pub fn run_reactor_loop(
                     if !flush_peer_outbox(mut poll, s, mut r.peers[s]) {
                         close_peer(mut r, mut poll, s)
                         closed_any = true
+                    }
+                }
+            }
+            // Straggler-hedge kick every 100ms for active streaming torrents so overdue urgent/near-cursor blocks
+            // get dual-requested promptly even if the slow peer stops sending!
+            for ti in 0u64..r.torrents.len() {
+                if !r.torrents[ti].alive || r.torrents[ti].paused || r.torrents[ti].finished { continue }
+                if !r.torrents[ti].stream_mode && r.torrents[ti].urgent_pieces.is_empty() { continue }
+                if r.torrents[ti].active_in_flight == 0u32 { continue }
+                for s in 0u64..r.peers.len() {
+                    if r.peers[s].alive && r.peers[s].torrent_idx == ti && r.peers[s].handshake_done && !r.peers[s].peer_choking {
+                        fill_peer_requests(mut r, ti, s, now_ns)
+                        if !flush_peer_outbox(mut poll, s, mut r.peers[s]) {
+                            close_peer(mut r, mut poll, s)
+                        }
                     }
                 }
             }

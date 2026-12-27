@@ -26,6 +26,7 @@
 #include <objc/objc.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #endif
 
 #define MAX_CAST_CONNS 16
@@ -567,6 +568,7 @@ typedef struct {
     char model[128];
     char status[192];
     char ip[64];
+    char protocol[16];
     uint16_t port;
     uint32_t if_idx;
     int busy;
@@ -577,6 +579,7 @@ typedef struct {
 typedef struct {
     CastDiscDev devs[MAX_CAST_DEVS];
     int count;
+    const char *cur_proto;
 } CastDiscCtx;
 
 static void copy_txt_key(const unsigned char *txt, uint16_t txt_len, const char *key, char *dst, size_t dst_cap) {
@@ -603,14 +606,16 @@ static void DNSSD_API on_cast_browse(
     (void)sdRef; (void)regtype;
     if (err != kDNSServiceErr_NoError || !(flags & kDNSServiceFlagsAdd) || !serviceName) return;
     CastDiscCtx *ctx = (CastDiscCtx *)context;
+    const char *proto = ctx->cur_proto ? ctx->cur_proto : "chromecast";
     for (int i = 0; i < ctx->count; i++) {
-        if (strcmp(ctx->devs[i].instance, serviceName) == 0) return;
+        if (strcmp(ctx->devs[i].instance, serviceName) == 0 && strcmp(ctx->devs[i].protocol, proto) == 0) return;
     }
     if (ctx->count >= MAX_CAST_DEVS) return;
     CastDiscDev *d = &ctx->devs[ctx->count++];
     memset(d, 0, sizeof(*d));
     snprintf(d->instance, sizeof(d->instance), "%s", serviceName);
     snprintf(d->domain, sizeof(d->domain), "%s", replyDomain ? replyDomain : "local.");
+    snprintf(d->protocol, sizeof(d->protocol), "%s", proto);
     d->if_idx = interfaceIndex;
 }
 
@@ -631,13 +636,21 @@ static void DNSSD_API on_cast_resolve(
     CastDiscDev *d = (CastDiscDev *)context;
     if (hosttarget) snprintf(d->host, sizeof(d->host), "%s", hosttarget);
     d->port = ntohs(port_be);
-    copy_txt_key(txtRecord, txtLen, "id", d->id, sizeof(d->id));
-    copy_txt_key(txtRecord, txtLen, "fn", d->name, sizeof(d->name));
-    copy_txt_key(txtRecord, txtLen, "md", d->model, sizeof(d->model));
-    copy_txt_key(txtRecord, txtLen, "rs", d->status, sizeof(d->status));
-    char st_buf[16];
-    copy_txt_key(txtRecord, txtLen, "st", st_buf, sizeof(st_buf));
-    d->busy = (st_buf[0] == '1') ? 1 : 0;
+    if (strcmp(d->protocol, "airplay") == 0) {
+        copy_txt_key(txtRecord, txtLen, "deviceid", d->id, sizeof(d->id));
+        copy_txt_key(txtRecord, txtLen, "model", d->model, sizeof(d->model));
+        snprintf(d->name, sizeof(d->name), "%s", d->instance);
+        d->status[0] = '\0';
+        d->busy = 0;
+    } else {
+        copy_txt_key(txtRecord, txtLen, "id", d->id, sizeof(d->id));
+        copy_txt_key(txtRecord, txtLen, "fn", d->name, sizeof(d->name));
+        copy_txt_key(txtRecord, txtLen, "md", d->model, sizeof(d->model));
+        copy_txt_key(txtRecord, txtLen, "rs", d->status, sizeof(d->status));
+        char st_buf[16];
+        copy_txt_key(txtRecord, txtLen, "st", st_buf, sizeof(st_buf));
+        d->busy = (st_buf[0] == '1') ? 1 : 0;
+    }
     if (!d->name[0]) snprintf(d->name, sizeof(d->name), "%s", d->instance);
     if (!d->id[0]) snprintf(d->id, sizeof(d->id), "%s", d->instance);
     d->resolved = 1;
@@ -710,17 +723,27 @@ int32_t cast_discover_json(uint8_t *out_buf, uint64_t out_cap, int32_t timeout_m
     memset(&ctx, 0, sizeof(ctx));
 
     DNSServiceRef browse_ref = NULL;
+    ctx.cur_proto = "chromecast";
     if (DNSServiceBrowse(&browse_ref, 0, 0, "_googlecast._tcp", "local.", on_cast_browse, &ctx) == kDNSServiceErr_NoError) {
         int browse_ms = timeout_ms / 2;
         if (browse_ms < 200) browse_ms = 200;
         pump_dnssd(browse_ref, browse_ms, NULL);
         DNSServiceRefDeallocate(browse_ref);
     }
+    DNSServiceRef air_ref = NULL;
+    ctx.cur_proto = "airplay";
+    if (DNSServiceBrowse(&air_ref, 0, 0, "_airplay._tcp", "local.", on_cast_browse, &ctx) == kDNSServiceErr_NoError) {
+        int air_ms = timeout_ms / 3;
+        if (air_ms < 150) air_ms = 150;
+        pump_dnssd(air_ref, air_ms, NULL);
+        DNSServiceRefDeallocate(air_ref);
+    }
 
     for (int i = 0; i < ctx.count; i++) {
         CastDiscDev *d = &ctx.devs[i];
+        const char *reg = (strcmp(d->protocol, "airplay") == 0) ? "_airplay._tcp" : "_googlecast._tcp";
         DNSServiceRef res_ref = NULL;
-        if (DNSServiceResolve(&res_ref, 0, d->if_idx, d->instance, "_googlecast._tcp", d->domain, on_cast_resolve, d) == kDNSServiceErr_NoError) {
+        if (DNSServiceResolve(&res_ref, 0, d->if_idx, d->instance, reg, d->domain, on_cast_resolve, d) == kDNSServiceErr_NoError) {
             pump_dnssd(res_ref, 300, &d->resolved);
             DNSServiceRefDeallocate(res_ref);
         }
@@ -741,6 +764,17 @@ int32_t cast_discover_json(uint8_t *out_buf, uint64_t out_cap, int32_t timeout_m
     for (int i = 0; i < ctx.count; i++) {
         CastDiscDev *d = &ctx.devs[i];
         if (!d->resolved || !d->got_ip || d->port == 0) continue;
+        // Skip duplicate AirPlay entry when the same TV IP was already discovered as Chromecast
+        if (strcmp(d->protocol, "airplay") == 0) {
+            int dup_cc = 0;
+            for (int j = 0; j < i; j++) {
+                if (ctx.devs[j].resolved && ctx.devs[j].got_ip && strcmp(ctx.devs[j].ip, d->ip) == 0 && strcmp(ctx.devs[j].protocol, "chromecast") == 0) {
+                    dup_cc = 1;
+                    break;
+                }
+            }
+            if (dup_cc) continue;
+        }
         if (emitted > 0) pos = append_raw(out, cap, pos, ",");
         emitted++;
         pos = append_raw(out, cap, pos, "{\"id\":");
@@ -752,8 +786,10 @@ int32_t cast_discover_json(uint8_t *out_buf, uint64_t out_cap, int32_t timeout_m
         pos = append_raw(out, cap, pos, ",\"ip\":");
         pos = append_json_escaped(out, cap, pos, d->ip);
         char pbuf[32];
-        snprintf(pbuf, sizeof(pbuf), ",\"port\":%u,\"status\":", (unsigned)d->port);
+        snprintf(pbuf, sizeof(pbuf), ",\"port\":%u,\"protocol\":", (unsigned)d->port);
         pos = append_raw(out, cap, pos, pbuf);
+        pos = append_json_escaped(out, cap, pos, d->protocol[0] ? d->protocol : "chromecast");
+        pos = append_raw(out, cap, pos, ",\"status\":");
         pos = append_json_escaped(out, cap, pos, d->status);
         pos = append_raw(out, cap, pos, d->busy ? ",\"busy\":true}" : ",\"busy\":false}");
     }
@@ -826,5 +862,37 @@ int32_t cast_trash_path(const uint8_t *path_bytes, uint64_t path_len) {
     (void)path_bytes;
     (void)path_len;
     return 0;
+#endif
+}
+
+// Prevent macOS idle system sleep while actively casting to a TV (releases cleanly on stop/shutdown).
+static os_unfair_lock g_awake_lock = OS_UNFAIR_LOCK_INIT;
+#ifdef __APPLE__
+static IOPMAssertionID g_awake_assertion = 0;
+static int g_awake_held = 0;
+#endif
+
+void cast_power_stay_awake(int32_t enable) {
+#ifdef __APPLE__
+    os_unfair_lock_lock(&g_awake_lock);
+    if (enable && !g_awake_held) {
+        CFStringRef reason = CFSTR("BloodTorrent active Cast playback");
+        IOReturn rc = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep,
+            kIOPMAssertionLevelOn,
+            reason,
+            &g_awake_assertion
+        );
+        if (rc == kIOReturnSuccess) {
+            g_awake_held = 1;
+        }
+    } else if (!enable && g_awake_held) {
+        IOPMAssertionRelease(g_awake_assertion);
+        g_awake_assertion = 0;
+        g_awake_held = 0;
+    }
+    os_unfair_lock_unlock(&g_awake_lock);
+#else
+    (void)enable;
 #endif
 }

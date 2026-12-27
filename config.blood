@@ -74,7 +74,7 @@ pub fn Config.defaults() -> Config needs { std.sys.Env } {
         stream_tail_mib: 4u64,
         stream_readahead_mib: 32u64,
         stream_chunk_kib: 256u64,
-        stream_request_window: 32u64,
+        stream_request_window: 256u64,
         default_player: "auto",
         watch_dir: .None,
         catalog_max_gb: .None,

@@ -48,6 +48,7 @@ pub shareable extern service OsExt {
     fn cast_kill_pgroup(pid: i32) = "cast_kill_pgroup"
     fn cast_pid_alive(pid: i32) -> i32 = "cast_pid_alive"
     fn cast_trash_path(path: [u8]) -> i32 = "cast_trash_path"
+    fn cast_power_stay_awake(enable: i32) = "cast_power_stay_awake"
 }
 
 /// Default owner-only Unix domain socket path (`~/.local/state/torr/torr.sock`, zero open TCP ports!).
@@ -114,6 +115,11 @@ pub fn local_network_perm(peer_ip: str, port: u16) -> i32 needs { OsExt } {
 pub fn trash_path(path: str) -> bool needs { OsExt } {
     let raw: [u8] = path
     OsExt.cast_trash_path(raw) == 1i32
+}
+
+/// Prevent system idle sleep while actively casting media to a TV.
+pub fn set_stay_awake(enable: bool) needs { OsExt } {
+    OsExt.cast_power_stay_awake(if enable { 1i32 } else { 0i32 })
 }
 
 /// Process CPU time (user + system) in seconds.

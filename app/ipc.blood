@@ -34,6 +34,13 @@ pub extern service MacUiBridge {
     fn login_item_set(enable: u64, wake_wfd: i32) -> u64 = "bt_login_item_set"
     fn reduce_motion() -> u64 = "bt_reduce_motion"
     fn relaunch_bundle() -> u64 = "bt_relaunch_bundle"
+    fn media_keys_init(wake_wfd: i32) -> u64 = "bt_media_keys_init"
+    fn media_keys_update(title: [u8], artist: [u8], duration: f64, elapsed: f64, playing: u64, active: u64, has_next: u64) -> u64 = "bt_media_keys_update"
+    fn media_keys_poll(mut out_val: [f64]) -> u64 = "bt_media_keys_poll"
+    fn airplay_show_picker(win_x: f64, win_y: f64) -> u64 = "bt_airplay_show_picker"
+    fn airplay_play(url: [u8], start_secs: f64) -> u64 = "bt_airplay_play"
+    fn airplay_control(cmd: u64, val: f64) -> u64 = "bt_airplay_control"
+    fn airplay_poll(mut out_stats: [f64]) -> u64 = "bt_airplay_poll"
 }
 
 pub fn open_wake_pipe() -> (i32, i32) needs { IpcBridge } {
@@ -447,4 +454,50 @@ pub fn reduce_motion() -> bool needs { MacUiBridge } {
 
 pub fn relaunch_bundle() -> bool needs { MacUiBridge } {
     MacUiBridge.relaunch_bundle() == 1u64
+}
+
+pub fn media_keys_init(wake_wfd: i32) needs { MacUiBridge } {
+    let _ = MacUiBridge.media_keys_init(wake_wfd)
+}
+
+pub fn media_keys_update(title: str, artist: str, duration: f64, elapsed: f64, playing: bool, active: bool, has_next: bool) needs { MacUiBridge } {
+    let tb: [u8] = title
+    let ab: [u8] = artist
+    let _ = MacUiBridge.media_keys_update(
+        tb,
+        ab,
+        duration,
+        elapsed,
+        if playing { 1u64 } else { 0u64 },
+        if active { 1u64 } else { 0u64 },
+        if has_next { 1u64 } else { 0u64 },
+    )
+}
+
+/// Returns `(cmd, val)`: 0=none, 1=toggle, 2=play, 3=pause, 4=skip_back, 5=skip_fwd, 6=seek, 7=next
+pub fn media_keys_poll() -> (u64, f64) needs { MacUiBridge } {
+    let out: Vec<f64> = [0.0]
+    let cmd = MacUiBridge.media_keys_poll(mut out)
+    (cmd, out[0])
+}
+
+pub fn airplay_show_picker(win_x: f64, win_y: f64) -> bool needs { MacUiBridge } {
+    MacUiBridge.airplay_show_picker(win_x, win_y) == 1u64
+}
+
+pub fn airplay_play(url: str, start_secs: f64) -> bool needs { MacUiBridge } {
+    if url.is_empty() { return false }
+    let raw: [u8] = url
+    MacUiBridge.airplay_play(raw, start_secs) == 1u64
+}
+
+pub fn airplay_control(cmd: u64, val: f64) -> bool needs { MacUiBridge } {
+    MacUiBridge.airplay_control(cmd, val) == 1u64
+}
+
+/// Returns `(active, cur_time, duration, state_code, external_active, volume)`.
+pub fn airplay_poll() -> (bool, f64, f64, u64, bool, f64) needs { MacUiBridge } {
+    let stats: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 1.0]
+    let ok = MacUiBridge.airplay_poll(mut stats) == 1u64
+    (ok, stats[0], stats[1], stats[2].to_u64(), stats[3] > 0.5, stats[4])
 }

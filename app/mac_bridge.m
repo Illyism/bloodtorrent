@@ -7,11 +7,16 @@
 // - Reduce Motion check & clean detached .app bundle relaunch
 
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
+#import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -730,5 +735,343 @@ uint64_t bt_relaunch_bundle(void) {
         posix_spawn_file_actions_destroy(&fa);
         posix_spawnattr_destroy(&attr);
         return rc == 0 ? 1u : 0u;
+    }
+}
+
+// ============================================================================
+// 6. macOS Media Keys & Control Center Now Playing (`MediaPlayer.framework`)
+// ============================================================================
+
+#define BT_MK_RING_CAP  16u
+#define BT_MK_RING_MASK (BT_MK_RING_CAP - 1u)
+
+typedef struct {
+    uint32_t cmd; // 1=toggle, 2=play, 3=pause, 4=back15, 5=fwd15, 6=seek, 7=next
+    double   val;
+} BtMediaEvt;
+
+static BtMediaEvt g_mk_ring[BT_MK_RING_CAP];
+static atomic_uint_fast32_t g_mk_w = 0;
+static atomic_uint_fast32_t g_mk_r = 0;
+static atomic_int g_mk_wake_fd = -1;
+static BOOL g_mk_inited = NO;
+static BOOL g_mk_active = NO;
+static BOOL g_mk_playing = NO;
+static BOOL g_mk_has_next = NO;
+static double g_mk_last_elapsed = -100.0;
+static double g_mk_last_dur = -1.0;
+static NSString *g_mk_last_title = nil;
+static NSString *g_mk_last_artist = nil;
+
+static void bt_mk_push(uint32_t cmd, double val) {
+    uint32_t wi = atomic_load_explicit(&g_mk_w, memory_order_relaxed);
+    uint32_t ri = atomic_load_explicit(&g_mk_r, memory_order_acquire);
+    if ((wi - ri) < BT_MK_RING_CAP) {
+        g_mk_ring[wi & BT_MK_RING_MASK].cmd = cmd;
+        g_mk_ring[wi & BT_MK_RING_MASK].val = val;
+        atomic_store_explicit(&g_mk_w, wi + 1u, memory_order_release);
+        int32_t fd = atomic_load_explicit(&g_mk_wake_fd, memory_order_acquire);
+        if (fd >= 0) wake_pipe_signal(fd);
+    }
+}
+
+static void bt_mk_set_commands_enabled(BOOL enabled, BOOL has_next) {
+    MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
+    cc.togglePlayPauseCommand.enabled = enabled;
+    cc.playCommand.enabled = enabled;
+    cc.pauseCommand.enabled = enabled;
+    cc.skipBackwardCommand.enabled = enabled;
+    cc.skipForwardCommand.enabled = enabled;
+    cc.changePlaybackPositionCommand.enabled = enabled;
+    cc.nextTrackCommand.enabled = (enabled && has_next);
+}
+
+static void bt_mk_init_main(void) {
+    if (g_mk_inited) return;
+    g_mk_inited = YES;
+    MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
+    cc.skipBackwardCommand.preferredIntervals = @[@15];
+    cc.skipForwardCommand.preferredIntervals = @[@15];
+
+    [cc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        bt_mk_push(1u, 0.0);
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        bt_mk_push(2u, 0.0);
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        bt_mk_push(3u, 0.0);
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.skipBackwardCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        MPSkipIntervalCommandEvent *se = [event isKindOfClass:[MPSkipIntervalCommandEvent class]]
+            ? (MPSkipIntervalCommandEvent *)event : nil;
+        double iv = (se && se.interval > 0.0) ? se.interval : 15.0;
+        bt_mk_push(4u, iv);
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.skipForwardCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        MPSkipIntervalCommandEvent *se = [event isKindOfClass:[MPSkipIntervalCommandEvent class]]
+            ? (MPSkipIntervalCommandEvent *)event : nil;
+        double iv = (se && se.interval > 0.0) ? se.interval : 15.0;
+        bt_mk_push(5u, iv);
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [cc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        if ([event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
+            MPChangePlaybackPositionCommandEvent *pe = (MPChangePlaybackPositionCommandEvent *)event;
+            bt_mk_push(6u, pe.positionTime);
+            return MPRemoteCommandHandlerStatusSuccess;
+        }
+        return MPRemoteCommandHandlerStatusCommandFailed;
+    }];
+    [cc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        bt_mk_push(7u, 0.0);
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    bt_mk_set_commands_enabled(NO, NO);
+}
+
+uint64_t bt_media_keys_init(int32_t wake_wfd) {
+    atomic_store_explicit(&g_mk_wake_fd, wake_wfd, memory_order_release);
+    if ([NSThread isMainThread]) {
+        @autoreleasepool { bt_mk_init_main(); }
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool { bt_mk_init_main(); }
+        });
+    }
+    return 1u;
+}
+
+uint64_t bt_media_keys_update(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *artist, uint64_t artist_len,
+    double duration, double elapsed,
+    uint64_t playing, uint64_t active, uint64_t has_next
+) {
+    if (![NSThread isMainThread]) return 0u;
+    @autoreleasepool {
+        if (!g_mk_inited) bt_mk_init_main();
+        BOOL act = (active != 0u);
+        if (!act) {
+            if (g_mk_active) {
+                g_mk_active = NO;
+                g_mk_playing = NO;
+                g_mk_has_next = NO;
+                g_mk_last_title = nil;
+                g_mk_last_artist = nil;
+                g_mk_last_elapsed = -100.0;
+                g_mk_last_dur = -1.0;
+                bt_mk_set_commands_enabled(NO, NO);
+                MPNowPlayingInfoCenter *np = [MPNowPlayingInfoCenter defaultCenter];
+                np.nowPlayingInfo = nil;
+                np.playbackState = MPNowPlayingPlaybackStateStopped;
+            }
+            return 1u;
+        }
+        NSString *t = (title && title_len > 0)
+            ? [[NSString alloc] initWithBytes:title length:(NSUInteger)title_len encoding:NSUTF8StringEncoding]
+            : @"BloodTorrent";
+        NSString *a = (artist && artist_len > 0)
+            ? [[NSString alloc] initWithBytes:artist length:(NSUInteger)artist_len encoding:NSUTF8StringEncoding]
+            : @"TV Cast";
+        BOOL pl = (playing != 0u);
+        BOOL hn = (has_next != 0u);
+        BOOL same = g_mk_active
+            && g_mk_playing == pl
+            && g_mk_has_next == hn
+            && [g_mk_last_title isEqualToString:t]
+            && [g_mk_last_artist isEqualToString:a]
+            && fabs(duration - g_mk_last_dur) < 1.0
+            && fabs(elapsed - g_mk_last_elapsed) < 1.5;
+        if (same) return 1u;
+
+        g_mk_active = YES;
+        g_mk_playing = pl;
+        g_mk_has_next = hn;
+        g_mk_last_title = t;
+        g_mk_last_artist = a;
+        g_mk_last_dur = duration;
+        g_mk_last_elapsed = elapsed;
+
+        bt_mk_set_commands_enabled(YES, hn);
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithCapacity:6];
+        info[MPMediaItemPropertyTitle] = t ?: @"BloodTorrent";
+        info[MPMediaItemPropertyArtist] = a ?: @"TV Cast";
+        if (duration > 0.0) info[MPMediaItemPropertyPlaybackDuration] = @(duration);
+        if (elapsed >= 0.0) info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(elapsed);
+        info[MPNowPlayingInfoPropertyPlaybackRate] = pl ? @1.0 : @0.0;
+        info[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeVideo);
+
+        MPNowPlayingInfoCenter *np = [MPNowPlayingInfoCenter defaultCenter];
+        np.nowPlayingInfo = info;
+        np.playbackState = pl ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+        return 1u;
+    }
+}
+
+uint64_t bt_media_keys_poll(double *out_val, uint64_t out_cap) {
+    uint32_t ri = atomic_load_explicit(&g_mk_r, memory_order_relaxed);
+    uint32_t wi = atomic_load_explicit(&g_mk_w, memory_order_acquire);
+    if (ri == wi) return 0u;
+    BtMediaEvt ev = g_mk_ring[ri & BT_MK_RING_MASK];
+    atomic_store_explicit(&g_mk_r, ri + 1u, memory_order_release);
+    if (out_val && out_cap >= 1u) out_val[0] = ev.val;
+    return (uint64_t)ev.cmd;
+}
+
+// ============================================================================
+// 7. Native macOS AirPlay 2 TV Routing (`AVPlayer` external + `AVRoutePickerView`)
+// ============================================================================
+
+static AVPlayer *g_ap_player = nil;
+static AVRoutePickerView *g_ap_picker = nil;
+static BOOL g_ap_active = NO;
+
+static NSButton * _Nullable bt_find_button_in(NSView *v) {
+    if (!v) return nil;
+    for (NSView *sub in v.subviews) {
+        if ([sub isKindOfClass:[NSButton class]]) return (NSButton *)sub;
+        NSButton *nested = bt_find_button_in(sub);
+        if (nested) return nested;
+    }
+    return nil;
+}
+
+static NSWindow * _Nullable bt_main_app_window(void) {
+    if (!NSApp) return nil;
+    NSWindow *fallback = nil;
+    for (NSWindow *w in [NSApp windows]) {
+        if (!w || [w isKindOfClass:[NSPanel class]]) continue;
+        if (w.isVisible) return w;
+        if (!fallback) fallback = w;
+    }
+    return fallback;
+}
+
+static AVPlayer *bt_ensure_airplay_player(void) {
+    if (!g_ap_player) {
+        g_ap_player = [[AVPlayer alloc] init];
+        g_ap_player.allowsExternalPlayback = YES;
+        g_ap_player.automaticallyWaitsToMinimizeStalling = YES;
+    }
+    return g_ap_player;
+}
+
+uint64_t bt_airplay_show_picker(double win_x, double win_y) {
+    if (![NSThread isMainThread]) return 0u;
+    @autoreleasepool {
+        NSWindow *w = bt_main_app_window();
+        if (!w || !w.contentView) return 0u;
+        AVPlayer *p = bt_ensure_airplay_player();
+        if (!g_ap_picker) {
+            g_ap_picker = [[AVRoutePickerView alloc] initWithFrame:NSMakeRect(0, 0, 24, 24)];
+            g_ap_picker.alphaValue = 0.01;
+            g_ap_picker.routePickerButtonBordered = NO;
+            g_ap_picker.player = p;
+        }
+        if (g_ap_picker.superview != w.contentView) {
+            [g_ap_picker removeFromSuperview];
+            [w.contentView addSubview:g_ap_picker];
+        }
+        NSSize sz = w.contentView.bounds.size;
+        CGFloat x = (win_x > 16.0 && win_x < sz.width - 16.0) ? (CGFloat)win_x : (sz.width - 80.0);
+        CGFloat y = (win_y > 16.0 && win_y < sz.height - 16.0) ? (sz.height - (CGFloat)win_y) : (sz.height - 60.0);
+        g_ap_picker.frame = NSMakeRect(x - 12.0, y - 12.0, 24.0, 24.0);
+        g_ap_picker.player = p;
+        NSButton *btn = bt_find_button_in(g_ap_picker);
+        if (btn) {
+            [btn performClick:nil];
+            return 1u;
+        }
+        return 0u;
+    }
+}
+
+uint64_t bt_airplay_play(const uint8_t *url_bytes, uint64_t url_len, double start_secs) {
+    if (![NSThread isMainThread] || !url_bytes || url_len == 0 || url_len > 4096) return 0u;
+    @autoreleasepool {
+        NSString *ustr = [[NSString alloc] initWithBytes:url_bytes length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
+        if (!ustr) return 0u;
+        NSURL *url = [NSURL URLWithString:ustr];
+        if (!url) return 0u;
+        AVPlayer *p = bt_ensure_airplay_player();
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        item.preferredForwardBufferDuration = 12.0;
+        [p replaceCurrentItemWithPlayerItem:item];
+        if (start_secs > 1.0) {
+            CMTime target = CMTimeMakeWithSeconds(start_secs, 600);
+            [p seekToTime:target toleranceBefore:CMTimeMakeWithSeconds(0.5, 600) toleranceAfter:CMTimeMakeWithSeconds(0.5, 600)];
+        }
+        [p play];
+        g_ap_active = YES;
+        if (g_ap_picker) g_ap_picker.player = p;
+        return 1u;
+    }
+}
+
+// cmd: 1=pause, 2=resume, 3=seek, 4=volume, 5=mute, 6=stop
+uint64_t bt_airplay_control(uint64_t cmd, double val) {
+    if (![NSThread isMainThread]) return 0u;
+    @autoreleasepool {
+        if (!g_ap_player) return 0u;
+        if (cmd == 1u) {
+            [g_ap_player pause];
+        } else if (cmd == 2u) {
+            [g_ap_player play];
+        } else if (cmd == 3u) {
+            double t = val > 0.0 ? val : 0.0;
+            CMTime target = CMTimeMakeWithSeconds(t, 600);
+            [g_ap_player seekToTime:target toleranceBefore:CMTimeMakeWithSeconds(0.5, 600) toleranceAfter:CMTimeMakeWithSeconds(0.5, 600)];
+        } else if (cmd == 4u) {
+            float v = (float)(val < 0.0 ? 0.0 : (val > 1.0 ? 1.0 : val));
+            g_ap_player.volume = v;
+        } else if (cmd == 5u) {
+            g_ap_player.muted = (val > 0.5);
+        } else if (cmd == 6u) {
+            [g_ap_player pause];
+            [g_ap_player replaceCurrentItemWithPlayerItem:nil];
+            g_ap_active = NO;
+        }
+        return 1u;
+    }
+}
+
+// Writes [current_time, duration, state (0=idle,1=playing,2=paused,3=buffering), external_active (0/1), volume]
+uint64_t bt_airplay_poll(double *out_stats, uint64_t out_cap) {
+    if (![NSThread isMainThread] || !out_stats || out_cap < 5u) return 0u;
+    if (!g_ap_active || !g_ap_player) {
+        out_stats[0] = 0.0; out_stats[1] = 0.0; out_stats[2] = 0.0; out_stats[3] = 0.0; out_stats[4] = 1.0;
+        return 0u;
+    }
+    @autoreleasepool {
+        CMTime cur = g_ap_player.currentTime;
+        double ct = (CMTIME_IS_NUMERIC(cur) && !CMTIME_IS_INDEFINITE(cur)) ? CMTimeGetSeconds(cur) : 0.0;
+        if (ct < 0.0 || isnan(ct) || isinf(ct)) ct = 0.0;
+        double dur = 0.0;
+        if (g_ap_player.currentItem) {
+            CMTime d = g_ap_player.currentItem.duration;
+            if (CMTIME_IS_NUMERIC(d) && !CMTIME_IS_INDEFINITE(d)) {
+                double dv = CMTimeGetSeconds(d);
+                if (dv > 0.0 && !isnan(dv) && !isinf(dv)) dur = dv;
+            }
+        }
+        double st = 2.0; // paused
+        if (g_ap_player.timeControlStatus == AVPlayerTimeControlStatusPlaying) st = 1.0;
+        else if (g_ap_player.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) st = 3.0;
+        out_stats[0] = ct;
+        out_stats[1] = dur;
+        out_stats[2] = st;
+        out_stats[3] = g_ap_player.externalPlaybackActive ? 1.0 : 0.0;
+        out_stats[4] = (double)g_ap_player.volume;
+        return 1u;
     }
 }

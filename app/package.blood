@@ -24,7 +24,7 @@ Package {
         macos: Link {
             c_sources: ["mac_bridge.m"]
             c_flags: ["-fobjc-arc", "-O3", "-Wall", "-Wextra", "-Werror"]
-            frameworks: ["AppKit", "Foundation", "ServiceManagement"]
+            frameworks: ["AppKit", "Foundation", "ServiceManagement", "AVFoundation", "AVKit", "MediaPlayer", "CoreMedia"]
         }
     }
 }

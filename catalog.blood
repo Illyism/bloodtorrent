@@ -8,6 +8,7 @@ pub const BEACON_FILE: str = "daemon.json"
 pub const TOKEN_FILE: str = "api-token"
 pub const COMPLETE_MARKER: str = ".torr-complete"
 pub const INCOMPLETE_MARKER: str = ".torr-incomplete"
+pub const PIN_MARKER: str = ".torr-pinned"
 pub const SESSION_DIR: str = "torrents"
 
 pub struct SavedTorrent {
@@ -33,6 +34,8 @@ pub struct CatalogEntry {
     pub total_bytes: u64
     pub downloaded_bytes: u64
     pub completed: bool
+    pub pinned: bool
+    pub mtime_ns: i64
     pub added_at: str
 }
 
@@ -92,6 +95,84 @@ pub fn mark_folder_complete(folder: str, info_hash_hex: str, total_bytes: u64) n
     let _ = try { std.sys.Fs.write_atomic(comp, out)?; true } catch { _ => false }
     let inc = std.path.join(folder, INCOMPLETE_MARKER)
     let _ = try { std.sys.Fs.remove(inc)?; true } catch { _ => false }
+}
+
+/// Pin or unpin a library folder so disk-budget auto-eviction never removes it.
+pub fn set_folder_pinned(folder: str, pinned: bool) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    let p = std.path.join(folder, PIN_MARKER)
+    if pinned {
+        try { std.sys.Fs.write_atomic(p, "1\n")?; true } catch { _ => false }
+    } else {
+        if !(std.sys.Fs.exists(p) ?? false) { return true }
+        try { std.sys.Fs.remove(p)?; true } catch { _ => false }
+    }
+}
+
+pub fn is_folder_pinned(folder: str) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    std.sys.Fs.exists(std.path.join(folder, PIN_MARKER)) ?? false
+}
+
+/// Enforce optional `catalog_max_gb` disk budget plus a 5 GiB free-space floor by evicting the oldest
+/// completed, unpinned, non-active folders first. Returns the number of folders evicted.
+pub fn enforce_disk_budget(download_dir: str, max_gb: u64, protected_dirs: [str]) -> u64 needs { std.sys.Fs, torr.sys.OsExt } {
+    if download_dir.is_empty() || max_gb == 0u64 { return 0u64 }
+    let cap_bytes = max_gb * 1073741824u64
+    let min_free = 5u64 * 1073741824u64
+    let entries = scan_library(download_dir)
+
+    let unpinned_total: u64 = 0u64
+    let candidates: Vec<CatalogEntry> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !e.pinned {
+            unpinned_total += e.downloaded_bytes
+        }
+        let is_prot = false
+        for pi in 0u64..protected_dirs.len() {
+            if protected_dirs[pi] == e.dir { is_prot = true; break }
+        }
+        if e.completed && !e.pinned && !is_prot {
+            candidates.push(e.clone())
+        }
+    }
+    let free_b = torr.sys.disk_free_bytes(download_dir)
+    if unpinned_total <= cap_bytes && (free_b == 0u64 || free_b >= min_free) {
+        return 0u64
+    }
+    // Insertion-sort candidates oldest-modified first
+    let n = candidates.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && candidates[j].mtime_ns < candidates[j - 1u64].mtime_ns {
+            let tmp = candidates[j].clone()
+            candidates[j] = candidates[j - 1u64].clone()
+            candidates[j - 1u64] = move tmp
+            j -= 1u64
+        }
+    }
+    let evicted: u64 = 0u64
+    let cur_total = unpinned_total
+    let cur_free = free_b
+    for i in 0u64..candidates.len() {
+        if cur_total <= cap_bytes && (cur_free == 0u64 || cur_free >= min_free) {
+            break
+        }
+        let dir = candidates[i].dir.clone()
+        let ok = if torr.sys.trash_path(dir.clone()) {
+            true
+        } else {
+            try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+        }
+        if ok {
+            let freed = candidates[i].downloaded_bytes
+            cur_total = if cur_total >= freed { cur_total - freed } else { 0u64 }
+            if cur_free > 0u64 { cur_free += freed }
+            evicted += 1u64
+        }
+    }
+    evicted
 }
 
 /// Check whether `allocated` physical bytes on disk indicate a sparse/incomplete file of logical `total` bytes.
@@ -373,6 +454,7 @@ pub fn scan_library(download_dir: str) -> Vec<CatalogEntry> needs { std.sys.Fs, 
             !sparse_incomp
         }
         let dl_bytes = if completed { acc.total } else { std.num.min(acc.allocated, acc.total) }
+        let pinned = is_folder_pinned(full)
         entries.push(CatalogEntry {
             info_hash: move ih,
             name: name.clone(),
@@ -384,6 +466,8 @@ pub fn scan_library(download_dir: str) -> Vec<CatalogEntry> needs { std.sys.Fs, 
             total_bytes: acc.total,
             downloaded_bytes: dl_bytes,
             completed,
+            pinned,
+            mtime_ns: st.modified.ns,
             added_at: "",
         })
     }
@@ -401,6 +485,7 @@ pub fn catalog_revision(entries: [CatalogEntry]) -> str {
         buf.push_u64(entries[i].downloaded_bytes)
         buf.push_byte(':')
         buf.push_byte(if entries[i].completed { '1' } else { '0' })
+        buf.push_byte(if entries[i].pinned { 'P' } else { '0' })
         buf.push_byte('\n')
     }
     let h = std.crypto.sha1(buf)
@@ -445,6 +530,8 @@ pub fn render_catalog_json(download_dir: str, entries: [CatalogEntry]) -> str {
         out.push_u64(entries[i].downloaded_bytes)
         out.push_str(",\"completed\":")
         out.push_str(if entries[i].completed { "true" } else { "false" })
+        out.push_str(",\"pinned\":")
+        out.push_str(if entries[i].pinned { "true" } else { "false" })
         out.push_byte('}')
     }
     out.push_str("]}")

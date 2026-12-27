@@ -52,6 +52,7 @@ pub struct CastDeviceItem {
     pub name: str
     pub ip: str
     pub port: u64
+    pub protocol: str
     pub status: str
     pub busy: bool
 }
@@ -65,6 +66,7 @@ pub struct LibraryItem {
     pub total_bytes: u64
     pub downloaded_bytes: u64
     pub completed: bool
+    pub pinned: bool
     pub dir: str
     pub main_file: str
 }
@@ -73,6 +75,28 @@ pub struct CastSubItem {
     pub id: u64
     pub name: str
     pub language: str
+}
+
+pub struct CastAudioItem {
+    pub ord: u64
+    pub codec: str
+    pub channels: u64
+    pub language: str
+    pub title: str
+}
+
+pub struct CastChapterItem {
+    pub start: f64
+    pub end: f64
+    pub title: str
+}
+
+pub struct LastCastSnap {
+    pub available: bool
+    pub title: str
+    pub device_name: str
+    pub current_time: f64
+    pub duration: f64
 }
 
 pub struct ThumbCacheEntry {
@@ -99,7 +123,19 @@ pub struct CastSnap {
     pub streaming: bool
     pub sub_count: u64
     pub active_sub: u64
+    pub sub_offset: f64
+    pub sub_scale: f64
     pub subtitles: Vec<CastSubItem>
+    pub audio_tracks: Vec<CastAudioItem>
+    pub active_audio: u64
+    pub audio_passthrough: bool
+    pub chapters: Vec<CastChapterItem>
+    pub airplay: bool
+    pub media_url: str
+    pub next_episode_title: str
+    pub next_episode_path: str
+    pub next_episode_torrent: str
+    pub next_episode_file_index: Option<u64>
 }
 
 pub struct CmdKEntry {
@@ -119,13 +155,20 @@ pub enum WorkerJob {
     Startup
     ScanTvs { notify: bool }
     SyncLibrary
-    LaunchSource { source: str, target_ip: str, target_name: str, target_port: u64 }
-    PlayTransfer { hash: str, content_kind: str, target_ip: str, target_name: str, target_port: u64 }
-    PlayFile { path: str, content_kind: str, target_ip: str, target_name: str, target_port: u64 }
+    LaunchSource { source: str, target_ip: str, target_name: str, target_port: u64, target_proto: str }
+    PlayTransfer { hash: str, content_kind: str, target_ip: str, target_name: str, target_port: u64, target_proto: str }
+    PlayFile { path: str, content_kind: str, target_ip: str, target_name: str, target_port: u64, target_proto: str }
+    PlayNextEpisode { torrent_id: str, file_index: Option<u64>, file_path: str, target_ip: str, target_name: str, target_port: u64, target_proto: str }
+    ResumeLastCast
+    PinLibraryItem { dir: str, pinned: bool }
     TogglePause { hash: str, paused: bool }
     RemoveTransfer { hash: str, delete_files: bool }
     CastControl { action: str, val: f64, seek_seq: u64 }
     CastSubtitle { track_id: u64 }
+    CastAudio { ord: u64, passthrough: bool }
+    CastSubOffset { delta: f64, reset: bool }
+    CastSubScale { scale: f64 }
+    AirPlaySync { current_time: f64, duration: f64, state: str }
     OpenPath { path: str }
     CheckPermissions { ip: str }
     StopDaemonForRelaunch
@@ -135,6 +178,7 @@ pub enum WorkerJob {
 pub enum WorkerEvent {
     FastSync { online: bool, dl_bps: u64, transfers: Vec<TransferItem> }
     CastSync { snap: CastSnap, from_action: bool }
+    LastCastSync { last: LastCastSnap }
     LibrarySync { download_dir: str, items: Vec<LibraryItem> }
     TvsSync { devices: Vec<CastDeviceItem>, notify: bool }
     PermissionsSync { local_net_denied: bool, force: bool }
@@ -167,9 +211,10 @@ pub struct AppState {
     pub show_cc_menu: bool
     pub scanning_tvs: bool
     pub user_picked_output: bool
-    pub target_ip: str           // empty = This Mac
+    pub target_ip: str           // empty = This Mac; "airplay" = native macOS AirPlay
     pub target_name: str
     pub target_port: u64
+    pub target_proto: str        // "" | "chromecast" | "airplay"
     pub target_busy: bool
     pub target_status: str
     pub allow_busy_tv: bool
@@ -177,6 +222,7 @@ pub struct AppState {
     pub transfers: Vec<TransferItem>
     pub devices: Vec<CastDeviceItem>
     pub library: Vec<LibraryItem>
+    pub last_cast: LastCastSnap
     pub cast_active: bool
     pub cast_device: str
     pub cast_device_ip: str
@@ -189,7 +235,22 @@ pub struct AppState {
     pub cast_streaming: bool
     pub cast_sub_count: u64
     pub cast_active_sub: u64
+    pub cast_sub_offset: f64
+    pub cast_sub_scale: f64
     pub cast_subtitles: Vec<CastSubItem>
+    pub cast_audio_tracks: Vec<CastAudioItem>
+    pub cast_active_audio: u64
+    pub cast_audio_passthrough: bool
+    pub cast_chapters: Vec<CastChapterItem>
+    pub cast_airplay: bool
+    pub cast_airplay_url: str
+    pub cast_airplay_ext: bool
+    pub cast_airplay_sync_tick: u64
+    pub cast_next_title: str
+    pub cast_next_path: str
+    pub cast_next_torrent: str
+    pub cast_next_file_idx: Option<u64>
+    pub last_pre_seek_secs: Option<f64>
     pub cast_optimistic_until_ns: u64
     pub pending_seek_secs: Option<f64>
     pub seek_settle_ticks: u64
@@ -228,13 +289,16 @@ pub enum Msg {
     ToggleCcMenu
     CloseCcMenu
     SelectMac
-    SelectTv { ip: str, name: str, port: u64, busy: bool, status: str }
+    SelectAirPlay
+    SelectTv { ip: str, name: str, port: u64, proto: str, busy: bool, status: str }
+    OpenAirPlayPicker
     ToggleAllowBusy
     ScanDevices
     FieldEdit { change: ui.FieldChange }
     PasteAndWatch
     OpenFilePicker
     WatchInput
+    ResumeLastCast
     WatchTransfer { hash: str, content_kind: str }
     RevealPath { path: str, select_file: bool }
     TogglePause { hash: str, paused: bool }
@@ -242,6 +306,7 @@ pub enum Msg {
     ConfirmRemove { hash: str, delete_files: bool }
     CancelRemove
     WatchLibrary { hash: str, file_path: str, dir_path: str, content_kind: str }
+    TogglePinLibrary { dir: str, pinned: bool }
     OpenDownloadsFolder
     CastControl { action: str, val: f64 }
     CastScrub { secs: f32 }
@@ -252,8 +317,16 @@ pub enum Msg {
     ScrubCancel
     CastTogglePlayPause
     CastSeekDelta { delta: f64 }
+    CastUndoSeek
+    CastJumpTenth { tenth: u64 }
+    CastChapterJump { dir: i64 }
+    CastPlayNext
     CastSubtitleToggle
     CastSubtitleSelect { track_id: u64 }
+    CastSubOffset { delta: f64, reset: bool }
+    CastSubScale { scale: f64 }
+    CastAudioSelect { ord: u64 }
+    CastAudioPassthroughToggle
     OpenLocalNetSettings
     DismissPermBanner
     RelaunchApp
@@ -335,7 +408,10 @@ priv fn parse_cast_snap(body: str) -> CastSnap {
         return CastSnap {
             active: false, device: "", device_ip: "", title: "", state: "IDLE",
             current_time: 0.0, duration: 0.0, hls_base: 0.0, hls_end: 0.0, streaming: false,
-            sub_count: 0u64, active_sub: 0u64, subtitles: [],
+            sub_count: 0u64, active_sub: 0u64, sub_offset: 0.0, sub_scale: 1.15, subtitles: [],
+            audio_tracks: [], active_audio: 0u64, audio_passthrough: false, chapters: [],
+            airplay: false, media_url: "",
+            next_episode_title: "", next_episode_path: "", next_episode_torrent: "", next_episode_file_index: .None,
         }
     }
     let device = try { c.field("device")?.as_str()? } catch { _ => "" }
@@ -348,6 +424,9 @@ priv fn parse_cast_snap(body: str) -> CastSnap {
     let hls_end = try { c.field("hls_end")?.as_f64()? } catch { _ => duration }
     let streaming = try { c.field("streaming")?.as_bool()? } catch { _ => false }
     let active_sub = try { c.field("active_subtitle")?.as_u64()? } catch { _ => 0u64 }
+    let sub_offset = try { c.field("sub_offset")?.as_f64()? } catch { _ => 0.0 }
+    let raw_sc = try { c.field("sub_scale")?.as_f64()? } catch { _ => 1.15 }
+    let sub_scale = if raw_sc >= 0.6 && raw_sc <= 2.0 { raw_sc } else { 1.15 }
     let subs: Vec<CastSubItem> = []
     if try { Option<std.json.Cursor>.Some(c.field("subtitles")?) } catch { _ => Option<std.json.Cursor>.None } is .Some(arr) {
         let sc: u64 = 0u64
@@ -360,12 +439,78 @@ priv fn parse_cast_snap(body: str) -> CastSnap {
             subs.push(CastSubItem { id: sid, name: move sname, language: move slang })
         }
     }
+    let atracks: Vec<CastAudioItem> = []
+    if try { Option<std.json.Cursor>.Some(c.field("audio_tracks")?) } catch { _ => Option<std.json.Cursor>.None } is .Some(arr) {
+        let ai: u64 = 0u64
+        loop {
+            let elem = try { arr.index(ai)? } catch { _ => break }
+            ai += 1u64
+            let ord = try { elem.field("ord")?.as_u64()? } catch { _ => ai - 1u64 }
+            let codec = try { elem.field("codec")?.as_str()? } catch { _ => "" }
+            let ch = try { elem.field("channels")?.as_u64()? } catch { _ => 2u64 }
+            let lang = try { elem.field("language")?.as_str()? } catch { _ => "" }
+            let atitle = try { elem.field("title")?.as_str()? } catch { _ => "" }
+            atracks.push(CastAudioItem { ord, codec: move codec, channels: ch, language: move lang, title: move atitle })
+        }
+    }
+    let active_audio = try { c.field("active_audio")?.as_u64()? } catch { _ => 0u64 }
+    let audio_passthrough = try { c.field("audio_passthrough")?.as_bool()? } catch { _ => false }
+    let chaps: Vec<CastChapterItem> = []
+    if try { Option<std.json.Cursor>.Some(c.field("chapters")?) } catch { _ => Option<std.json.Cursor>.None } is .Some(arr) {
+        let ci: u64 = 0u64
+        loop {
+            let elem = try { arr.index(ci)? } catch { _ => break }
+            ci += 1u64
+            let st_s = try { elem.field("start")?.as_f64()? } catch { _ => 0.0 }
+            let en_s = try { elem.field("end")?.as_f64()? } catch { _ => st_s }
+            let ctitle = try { elem.field("title")?.as_str()? } catch { _ => "Chapter $ci" }
+            chaps.push(CastChapterItem { start: st_s, end: en_s, title: move ctitle })
+        }
+    }
+    let airplay = try { c.field("airplay")?.as_bool()? } catch { _ => false }
+    let media_url = try { c.field("media_url")?.as_str()? } catch { _ => "" }
+    let next_title = ""
+    let next_path = ""
+    let next_torrent = ""
+    let next_fi: Option<u64> = .None
+    if try { Option<std.json.Cursor>.Some(c.field("next_episode")?) } catch { _ => Option<std.json.Cursor>.None } is .Some(nc) {
+        next_title = try { nc.field("title")?.as_str()? } catch { _ => "" }
+        next_path = try { nc.field("file_path")?.as_str()? } catch { _ => "" }
+        next_torrent = try { nc.field("torrent_id")?.as_str()? } catch { _ => "" }
+        next_fi = try { Option<u64>.Some(nc.field("file_index")?.as_u64()?) } catch { _ => Option<u64>.None }
+    }
     let sc = subs.len()
     CastSnap {
         active: true, device: move device, device_ip: move device_ip, title: move title,
         state: move state, current_time, duration, hls_base, hls_end, streaming,
-        sub_count: sc, active_sub, subtitles: move subs,
+        sub_count: sc, active_sub, sub_offset, sub_scale, subtitles: move subs,
+        audio_tracks: move atracks, active_audio, audio_passthrough, chapters: move chaps,
+        airplay, media_url: move media_url,
+        next_episode_title: move next_title, next_episode_path: move next_path,
+        next_episode_torrent: move next_torrent, next_episode_file_index: next_fi,
     }
+}
+
+priv fn fetch_last_cast(sock_path: str) -> LastCastSnap needs { std.sys.Net, std.os.Libc, torr_app.ipc.IpcBridge } {
+    if torr_app.ipc.call(sock_path, "GET", "/api/v1/cast/last", .None) is .Some((code, body)) {
+        if code == 200u16 {
+            let raw: [u8] = body
+            let c = std.json.Cursor.new(raw)
+            let avail = try { c.field("available")?.as_bool()? } catch { _ => false }
+            if avail {
+                if try { Option<std.json.Cursor>.Some(c.field("session")?) } catch { _ => Option<std.json.Cursor>.None } is .Some(sc) {
+                    let t = try { sc.field("title")?.as_str()? } catch { _ => "" }
+                    let d = try { sc.field("device_name")?.as_str()? } catch { _ => "" }
+                    let ct = try { sc.field("current_time")?.as_f64()? } catch { _ => 0.0 }
+                    let dur = try { sc.field("duration")?.as_f64()? } catch { _ => 0.0 }
+                    if !t.is_empty() {
+                        return LastCastSnap { available: true, title: move t, device_name: move d, current_time: ct, duration: dur }
+                    }
+                }
+            }
+        }
+    }
+    LastCastSnap { available: false, title: "", device_name: "", current_time: 0.0, duration: 0.0 }
 }
 
 priv fn fetch_cast(sock_path: str) -> Option<(CastSnap, str)> needs { std.sys.Net, std.os.Libc, torr_app.ipc.IpcBridge } {
@@ -429,12 +574,13 @@ priv fn fetch_library(sock_path: str) -> (str, Vec<LibraryItem>, str) needs { st
                     let tot = try { it.field("total_bytes")?.as_u64()? } catch { _ => 0u64 }
                     let dl = try { it.field("downloaded_bytes")?.as_u64()? } catch { _ => tot }
                     let comp = try { it.field("completed")?.as_bool()? } catch { _ => true }
+                    let pinned = try { it.field("pinned")?.as_bool()? } catch { _ => false }
                     let dir = try { it.field("dir")?.as_str()? } catch { _ => "" }
                     let mf = try { it.field("main_file_path")?.as_str()? } catch { _ => "" }
                     items.push(LibraryItem {
                         info_hash: move ih, name: pretty_catalog_name(raw_name),
                         content_kind: move ckind, format_label: move flbl,
-                        file_count: fcnt, total_bytes: tot, downloaded_bytes: dl, completed: comp,
+                        file_count: fcnt, total_bytes: tot, downloaded_bytes: dl, completed: comp, pinned,
                         dir: move dir, main_file: move mf,
                     })
                 }
@@ -457,10 +603,11 @@ priv fn fetch_tvs(sock_path: str) -> Vec<CastDeviceItem> needs { std.sys.Net, st
                     let name = try { d.field("name")?.as_str()? } catch { _ => "" }
                     let ip = try { d.field("ip")?.as_str()? } catch { _ => "" }
                     let port = try { d.field("port")?.as_u64()? } catch { _ => 8009u64 }
+                    let proto = try { d.field("protocol")?.as_str()? } catch { _ => "chromecast" }
                     let status = try { d.field("status")?.as_str()? } catch { _ => "" }
                     let busy = try { d.field("busy")?.as_bool()? } catch { _ => false }
                     if !ip.is_empty() {
-                        devs.push(CastDeviceItem { name, ip, port, status, busy })
+                        devs.push(CastDeviceItem { name, ip, port, protocol: move proto, status, busy })
                     }
                 }
             }
@@ -542,15 +689,17 @@ priv fn infer_local_kind(path: str) -> str {
 priv fn exec_play_target(
     sock_path: str,
     hash_opt: Option<str>,
+    file_index_opt: Option<u64>,
     file_opt: Option<str>,
     content_kind: str,
     target_ip: str,
     target_name: str,
     target_port: u64,
+    target_proto: str,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
     wake_w: i32,
 ) needs { std.sys.Net, std.sys.Process, std.os.Libc, torr_app.ipc.IpcBridge } {
-    let want_cast = !target_ip.is_empty() && is_castable_kind(content_kind)
+    let want_cast = (!target_ip.is_empty() || target_proto == "airplay") && is_castable_kind(content_kind)
     if !want_cast {
         if hash_opt is .Some(ih) {
             match torr_app.ipc.call(sock_path, "POST", "/api/v1/torrents/$ih/open", .Some("{\"launch\":true}")) {
@@ -593,6 +742,10 @@ priv fn exec_play_target(
     if hash_opt is .Some(ih) {
         p.push_str("\"torrent_id\":")
         torr_app.ipc.push_json_str(mut p, ih)
+        if file_index_opt is .Some(fi) {
+            p.push_str(",\"file_index\":")
+            p.push_u64(fi)
+        }
     } else if file_opt is .Some(fp) {
         p.push_str("\"file_path\":")
         torr_app.ipc.push_json_str(mut p, fp)
@@ -601,17 +754,27 @@ priv fn exec_play_target(
     }
     p.push_str(",\"device\":")
     torr_app.ipc.push_json_str(mut p, target_name)
-    p.push_str(",\"device_ip\":")
-    torr_app.ipc.push_json_str(mut p, target_ip)
-    p.push_str(",\"device_port\":")
-    p.push_u64(target_port)
+    if target_proto == "airplay" {
+        p.push_str(",\"protocol\":\"airplay\"")
+        if !target_ip.is_empty() && target_ip != "airplay" {
+            p.push_str(",\"device_ip\":")
+            torr_app.ipc.push_json_str(mut p, target_ip)
+        }
+    } else {
+        p.push_str(",\"device_ip\":")
+        torr_app.ipc.push_json_str(mut p, target_ip)
+        p.push_str(",\"device_port\":")
+        p.push_u64(target_port)
+    }
     p.push_byte('}')
 
     match torr_app.ipc.call(sock_path, "POST", "/api/v1/cast/play", .Some(std.bytes.Bytes.into_str_lossy(move p))) {
         .Some((code, body)) => {
             if code == 200u16 {
                 let snap = parse_cast_snap(body)
-                let lbl = if snap.state == "PLAYING" || snap.state == "BUFFERING" || snap.state == "PAUSED" {
+                let lbl = if snap.airplay {
+                    "Choose your Apple TV in AirPlay"
+                } else if snap.state == "PLAYING" || snap.state == "BUFFERING" || snap.state == "PAUSED" {
                     "Playing on $target_name"
                 } else {
                     "Started on $target_name"
@@ -678,6 +841,8 @@ priv fn run_action_worker(
                     cast_active_now = cs.active
                     emit_event(events, wake_w, WorkerEvent.CastSync { snap: move cs, from_action: false })
                 }
+                let last_c = fetch_last_cast(sock_path)
+                emit_event(events, wake_w, WorkerEvent.LastCastSync { last: move last_c })
                 let devs = fetch_tvs(sock_path)
                 let probe_ip = if devs.is_empty() { "" } else { devs[0].ip.clone() }
                 let any_casting_tv = false
@@ -728,7 +893,7 @@ priv fn run_action_worker(
                 let (dd, lib, _) = fetch_library(sock_path)
                 emit_event(events, wake_w, WorkerEvent.LibrarySync { download_dir: move dd, items: move lib })
             },
-            .LaunchSource { source, target_ip, target_name, target_port } => {
+            .LaunchSource { source, target_ip, target_name, target_port, target_proto } => {
                 let (online, _, _, _) = fetch_fast(sock_path)
                 if !online {
                     let _ = torr_app.ipc.spawn_daemon(home_dir)
@@ -751,8 +916,8 @@ priv fn run_action_worker(
                                 emit_event(events, wake_w, WorkerEvent.FastSync { online: on, dl_bps: dl, transfers: move tr })
                                 // Auto-launch player/TV ONLY for video (or audio when casting to a TV).
                                 // Books, comics, music on Mac, archives, and resolving magnets download cleanly with zero VLC popups!
-                                if !ih.is_empty() && (ckind == "video" || (ckind == "audio" && !target_ip.is_empty())) {
-                                    exec_play_target(sock_path, .Some(ih), .None, ckind, target_ip, target_name, target_port, events, wake_w)
+                                if !ih.is_empty() && (ckind == "video" || (ckind == "audio" && (!target_ip.is_empty() || target_proto == "airplay"))) {
+                                    exec_play_target(sock_path, .Some(ih), .None, .None, ckind, target_ip, target_name, target_port, target_proto, events, wake_w)
                                 } else {
                                     let msg = if ckind == "audio" {
                                         "Downloading audio..."
@@ -775,14 +940,48 @@ priv fn run_action_worker(
                     }
                 } else {
                     let lkind = infer_local_kind(source)
-                    exec_play_target(sock_path, .None, .Some(source), lkind, target_ip, target_name, target_port, events, wake_w)
+                    exec_play_target(sock_path, .None, .None, .Some(source), lkind, target_ip, target_name, target_port, target_proto, events, wake_w)
                 }
             },
-            .PlayTransfer { hash, content_kind, target_ip, target_name, target_port } => {
-                exec_play_target(sock_path, .Some(hash), .None, content_kind, target_ip, target_name, target_port, events, wake_w)
+            .PlayTransfer { hash, content_kind, target_ip, target_name, target_port, target_proto } => {
+                exec_play_target(sock_path, .Some(hash), .None, .None, content_kind, target_ip, target_name, target_port, target_proto, events, wake_w)
             },
-            .PlayFile { path, content_kind, target_ip, target_name, target_port } => {
-                exec_play_target(sock_path, .None, .Some(path), content_kind, target_ip, target_name, target_port, events, wake_w)
+            .PlayFile { path, content_kind, target_ip, target_name, target_port, target_proto } => {
+                exec_play_target(sock_path, .None, .None, .Some(path), content_kind, target_ip, target_name, target_port, target_proto, events, wake_w)
+            },
+            .PlayNextEpisode { torrent_id, file_index, file_path, target_ip, target_name, target_port, target_proto } => {
+                if !torrent_id.is_empty() && file_index.is_some() {
+                    exec_play_target(sock_path, .Some(torrent_id), file_index, .None, "video", target_ip, target_name, target_port, target_proto, events, wake_w)
+                } else if !file_path.is_empty() {
+                    exec_play_target(sock_path, .None, .None, .Some(file_path), "video", target_ip, target_name, target_port, target_proto, events, wake_w)
+                }
+            },
+            .ResumeLastCast => {
+                match torr_app.ipc.call(sock_path, "POST", "/api/v1/cast/resume", .Some("{}")) {
+                    .Some((code, body)) => {
+                        if code == 200u16 {
+                            let snap = parse_cast_snap(body)
+                            let dn = snap.device.clone()
+                            emit_event(events, wake_w, WorkerEvent.CastSync { snap: move snap, from_action: true })
+                            emit_event(events, wake_w, WorkerEvent.ActionDone { msg: "Resumed on $dn", is_err: false })
+                        } else {
+                            emit_event(events, wake_w, WorkerEvent.ActionDone { msg: torr_app.ipc.parse_error_msg(body, "Could not resume session"), is_err: true })
+                        }
+                    },
+                    .None => emit_event(events, wake_w, WorkerEvent.ActionDone { msg: "Could not reach download service", is_err: true }),
+                }
+            },
+            .PinLibraryItem { dir, pinned } => {
+                let p = std.bytes.Bytes.with_capacity(256u64)
+                p.push_str("{\"dir\":")
+                torr_app.ipc.push_json_str(mut p, dir)
+                p.push_str(",\"pinned\":")
+                p.push_str(if pinned { "true" } else { "false" })
+                p.push_byte('}')
+                let _ = torr_app.ipc.call(sock_path, "POST", "/api/v1/catalog/pin", .Some(std.bytes.Bytes.into_str_lossy(move p)))
+                let (dd, lib, _) = fetch_library(sock_path)
+                emit_event(events, wake_w, WorkerEvent.LibrarySync { download_dir: move dd, items: move lib })
+                emit_event(events, wake_w, WorkerEvent.ActionDone { msg: if pinned { "Pinned in Library (kept during auto-cleanup)" } else { "Unpinned from Library" }, is_err: false })
             },
             .TogglePause { hash, paused } => {
                 let act = if paused { "resume" } else { "pause" }
@@ -839,6 +1038,52 @@ priv fn run_action_worker(
                         emit_event(events, wake_w, WorkerEvent.CastSync { snap: parse_cast_snap(resp), from_action: true })
                     }
                 }
+            },
+            .CastAudio { ord, passthrough } => {
+                let pt = if passthrough { "true" } else { "false" }
+                let body = "{\"action\":\"audio\",\"value\":$ord,\"passthrough\":$pt}"
+                match torr_app.ipc.call(sock_path, "POST", "/api/v1/cast/control", .Some(body)) {
+                    .Some((code, resp)) => {
+                        if code == 200u16 {
+                            emit_event(events, wake_w, WorkerEvent.CastSync { snap: parse_cast_snap(resp), from_action: true })
+                            emit_event(events, wake_w, WorkerEvent.ActionDone { msg: "Switched audio stream", is_err: false })
+                        } else {
+                            emit_event(events, wake_w, WorkerEvent.ActionDone { msg: torr_app.ipc.parse_error_msg(resp, "Audio switch failed"), is_err: true })
+                        }
+                    },
+                    .None => emit_event(events, wake_w, WorkerEvent.ActionDone { msg: "Could not switch audio track", is_err: true }),
+                }
+            },
+            .CastSubOffset { delta, reset } => {
+                let body = if reset {
+                    "{\"action\":\"sub_offset\",\"value\":0.0}"
+                } else {
+                    "{\"action\":\"sub_offset\",\"delta\":${torr_app.ipc.format_f64_2(delta)}}"
+                }
+                if torr_app.ipc.call(sock_path, "POST", "/api/v1/cast/control", .Some(body)) is .Some((code, resp)) {
+                    if code == 200u16 {
+                        emit_event(events, wake_w, WorkerEvent.CastSync { snap: parse_cast_snap(resp), from_action: true })
+                    }
+                }
+            },
+            .CastSubScale { scale } => {
+                let body = "{\"action\":\"sub_scale\",\"value\":${torr_app.ipc.format_f64_2(scale)}}"
+                if torr_app.ipc.call(sock_path, "POST", "/api/v1/cast/control", .Some(body)) is .Some((code, resp)) {
+                    if code == 200u16 {
+                        emit_event(events, wake_w, WorkerEvent.CastSync { snap: parse_cast_snap(resp), from_action: true })
+                    }
+                }
+            },
+            .AirPlaySync { current_time, duration, state } => {
+                let p = std.bytes.Bytes.with_capacity(128u64)
+                p.push_str("{\"action\":\"airplay_sync\",\"current_time\":")
+                p.push_str(torr_app.ipc.format_f64_2(current_time))
+                p.push_str(",\"duration\":")
+                p.push_str(torr_app.ipc.format_f64_2(duration))
+                p.push_str(",\"state\":")
+                torr_app.ipc.push_json_str(mut p, state)
+                p.push_byte('}')
+                let _ = torr_app.ipc.call(sock_path, "POST", "/api/v1/cast/control", .Some(std.bytes.Bytes.into_str_lossy(move p)))
             },
             .OpenPath { path } => {
                 torr_app.ipc.open_path(path)
@@ -1070,8 +1315,11 @@ priv fn apply_worker_events(
                 st.dl_bps = dl_bps
                 st.transfers = move transfers
             },
+            .LastCastSync { last } => {
+                st.last_cast = move last
+            },
             .CastSync { snap, from_action } => {
-                if from_action && st.busy_action == "Seeking..." {
+                if from_action && (st.busy_action == "Seeking..." || st.busy_action == "Switching audio...") {
                     st.busy_action = ""
                 }
                 // Avoid stale background polls overwriting fresh optimistic UI clicks/scrubs
@@ -1082,8 +1330,15 @@ priv fn apply_worker_events(
                     st.cast_streaming = snap.streaming
                     st.cast_sub_count = snap.sub_count
                     st.cast_subtitles = move snap.subtitles
+                    st.cast_audio_tracks = move snap.audio_tracks
+                    st.cast_chapters = move snap.chapters
+                    st.cast_next_title = move snap.next_episode_title
+                    st.cast_next_path = move snap.next_episode_path
+                    st.cast_next_torrent = move snap.next_episode_torrent
+                    st.cast_next_file_idx = snap.next_episode_file_index
                     continue
                 }
+                let was_airplay = st.cast_airplay
                 st.cast_active = snap.active
                 if snap.active {
                     let title_changed = st.cast_title != snap.title
@@ -1107,7 +1362,30 @@ priv fn apply_worker_events(
                     st.cast_streaming = snap.streaming
                     st.cast_sub_count = snap.sub_count
                     st.cast_active_sub = snap.active_sub
+                    st.cast_sub_offset = snap.sub_offset
+                    st.cast_sub_scale = snap.sub_scale
                     st.cast_subtitles = move snap.subtitles
+                    st.cast_audio_tracks = move snap.audio_tracks
+                    st.cast_active_audio = snap.active_audio
+                    st.cast_audio_passthrough = snap.audio_passthrough
+                    st.cast_chapters = move snap.chapters
+                    st.cast_airplay = snap.airplay
+                    st.cast_next_title = move snap.next_episode_title
+                    st.cast_next_path = move snap.next_episode_path
+                    st.cast_next_torrent = move snap.next_episode_torrent
+                    st.cast_next_file_idx = snap.next_episode_file_index
+                    if snap.airplay && !snap.media_url.is_empty() && snap.media_url != st.cast_airplay_url {
+                        st.cast_airplay_url = snap.media_url.clone()
+                        let rel = if snap.current_time > snap.hls_base { snap.current_time - snap.hls_base } else { 0.0 }
+                        let _ = torr_app.ipc.airplay_play(snap.media_url, rel)
+                        if !st.cast_airplay_ext {
+                            let _ = torr_app.ipc.airplay_show_picker(880.0, 48.0)
+                        }
+                    } else if !snap.airplay && was_airplay {
+                        let _ = torr_app.ipc.airplay_control(6u64, 0.0)
+                        st.cast_airplay_url = ""
+                        st.cast_airplay_ext = false
+                    }
                     if title_changed {
                         st.thumb_cache.clear()
                         st.thumb_cache_title = st.cast_title.clone()
@@ -1116,16 +1394,21 @@ priv fn apply_worker_events(
                         st.thumb_req_bucket = std.u64.MAX
                         st.thumb_shown_bucket = std.u64.MAX
                         st.show_cc_menu = false
+                        st.last_pre_seek_secs = .None
                     }
                     // If a Cast session is already live on startup, reflect that TV in the top-right pill
-                    if !st.user_picked_output && st.target_ip.is_empty() && !snap.device_ip.is_empty() {
-                        st.target_ip = snap.device_ip.clone()
+                    if !st.user_picked_output && st.target_ip.is_empty() && (!snap.device_ip.is_empty() || snap.airplay) {
+                        st.target_ip = if snap.airplay && snap.device_ip.is_empty() { "airplay" } else { snap.device_ip.clone() }
                         st.target_name = snap.device.clone()
                         st.target_port = 8009u64
+                        st.target_proto = if snap.airplay { "airplay" } else { "chromecast" }
                         st.target_busy = false
                         st.target_status = ""
                     }
                 } else {
+                    if was_airplay {
+                        let _ = torr_app.ipc.airplay_control(6u64, 0.0)
+                    }
                     st.cast_state = "IDLE"
                     st.cast_time = 0.0
                     st.cast_duration = 0.0
@@ -1134,7 +1417,21 @@ priv fn apply_worker_events(
                     st.cast_streaming = false
                     st.cast_sub_count = 0u64
                     st.cast_active_sub = 0u64
+                    st.cast_sub_offset = 0.0
+                    st.cast_sub_scale = 1.15
                     st.cast_subtitles.clear()
+                    st.cast_audio_tracks.clear()
+                    st.cast_active_audio = 0u64
+                    st.cast_audio_passthrough = false
+                    st.cast_chapters.clear()
+                    st.cast_airplay = false
+                    st.cast_airplay_url = ""
+                    st.cast_airplay_ext = false
+                    st.cast_next_title = ""
+                    st.cast_next_path = ""
+                    st.cast_next_torrent = ""
+                    st.cast_next_file_idx = .None
+                    st.last_pre_seek_secs = .None
                     st.show_cc_menu = false
                     st.scrub_hovering = false
                     st.scrub_dragging = false
@@ -1257,7 +1554,8 @@ priv fn dispatch_cast_seek(
     tx: std.sync.Sink<WorkerJob>,
     seek_gen: std.sync.Shared<std.sync.Atomic<u64>>,
     target: f64,
-) {
+    record_undo: bool,
+) needs { torr_app.ipc.MacUiBridge } {
     let clamped = if target < 0.0 {
         0.0
     } else if st.cast_duration > 1.0 && target > st.cast_duration - 1.0 {
@@ -1265,12 +1563,43 @@ priv fn dispatch_cast_seek(
     } else {
         target
     }
+    if record_undo {
+        let prev_t = if st.scrub_dragging { st.scrub_pre_drag_secs } else { st.cast_time }
+        let dt = if prev_t >= clamped { prev_t - clamped } else { clamped - prev_t }
+        if dt >= 2.0 {
+            st.last_pre_seek_secs = .Some(prev_t)
+        }
+    }
     let seq = seek_gen.with { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
     st.cast_time = clamped
     st.pending_seek_secs = .None
+    if st.cast_airplay && clamped >= st.cast_hls_base && st.cast_hls_end > st.cast_hls_base + 2.0 && clamped <= st.cast_hls_end - 2.0 {
+        let rel = clamped - st.cast_hls_base
+        let _ = torr_app.ipc.airplay_control(3u64, rel)
+        st.cast_optimistic_until_ns = std.perf.now_ns() + 2_000_000_000u64
+        return
+    }
     st.busy_action = "Seeking..."
     st.cast_optimistic_until_ns = std.perf.now_ns() + 25_000_000_000u64
     dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: clamped, seek_seq: seq })
+}
+
+priv fn dispatch_play_next_episode(mut st: AppState, tx: std.sync.Sink<WorkerJob>) {
+    if st.cast_next_title.is_empty() { return }
+    let tip = if !st.cast_device_ip.is_empty() { st.cast_device_ip.clone() } else { st.target_ip.clone() }
+    let tname = if !st.cast_device.is_empty() { st.cast_device.clone() } else { st.target_name.clone() }
+    let tport = if st.target_port > 0u64 { st.target_port } else { 8009u64 }
+    let tproto = if st.cast_airplay { "airplay" } else { st.target_proto.clone() }
+    st.busy_action = "Next episode..."
+    dispatch_job(tx, WorkerJob.PlayNextEpisode {
+        torrent_id: st.cast_next_torrent.clone(),
+        file_index: st.cast_next_file_idx,
+        file_path: st.cast_next_path.clone(),
+        target_ip: move tip,
+        target_name: move tname,
+        target_port: tport,
+        target_proto: move tproto,
+    })
 }
 
 priv fn start_playback_request(
@@ -1280,9 +1609,9 @@ priv fn start_playback_request(
     file_opt: Option<str>,
     content_kind: str,
 ) {
-    let want_cast = !st.target_ip.is_empty() && is_castable_kind(content_kind)
+    let want_cast = (!st.target_ip.is_empty() || st.target_proto == "airplay") && is_castable_kind(content_kind)
     let already_our_cast = is_our_cast_target(st)
-    if want_cast && st.target_busy && !st.allow_busy_tv && !already_our_cast {
+    if want_cast && st.target_proto != "airplay" && st.target_busy && !st.allow_busy_tv && !already_our_cast {
         set_toast(mut st, "${st.target_name} is in use. Click 'Play anyway' in the TV menu.", true)
         st.show_output_menu = true
         return
@@ -1297,6 +1626,7 @@ priv fn start_playback_request(
         "Opening player..."
     }
     let tip = if want_cast { st.target_ip.clone() } else { "" }
+    let tproto = if want_cast { st.target_proto.clone() } else { "" }
     if hash_opt is .Some(ih) {
         dispatch_job(tx, WorkerJob.PlayTransfer {
             hash: ih.clone(),
@@ -1304,6 +1634,7 @@ priv fn start_playback_request(
             target_ip: move tip,
             target_name: st.target_name.clone(),
             target_port: st.target_port,
+            target_proto: move tproto,
         })
     } else if file_opt is .Some(fp) {
         dispatch_job(tx, WorkerJob.PlayFile {
@@ -1312,6 +1643,7 @@ priv fn start_playback_request(
             target_ip: move tip,
             target_name: st.target_name.clone(),
             target_port: st.target_port,
+            target_proto: move tproto,
         })
     }
 }
@@ -1322,9 +1654,9 @@ priv fn launch_source_async(mut st: AppState, tx: std.sync.Sink<WorkerJob>, raw_
         set_toast(mut st, "Paste a magnet link or choose a file first", true)
         return
     }
-    let is_tv = !st.target_ip.is_empty()
+    let is_tv = !st.target_ip.is_empty() || st.target_proto == "airplay"
     let already_our_cast = is_our_cast_target(st)
-    if is_tv && st.target_busy && !st.allow_busy_tv && !already_our_cast {
+    if is_tv && st.target_proto != "airplay" && st.target_busy && !st.allow_busy_tv && !already_our_cast {
         set_toast(mut st, "${st.target_name} is in use. Click 'Play anyway' in the TV menu.", true)
         st.show_output_menu = true
         return
@@ -1338,6 +1670,7 @@ priv fn launch_source_async(mut st: AppState, tx: std.sync.Sink<WorkerJob>, raw_
         target_ip: st.target_ip.clone(),
         target_name: st.target_name.clone(),
         target_port: st.target_port,
+        target_proto: st.target_proto.clone(),
     })
 }
 
@@ -1380,6 +1713,24 @@ priv fn build_cmdk_entries(st: AppState) -> Vec<CmdKEntry> {
             raw.push(CmdKEntry {
                 icon: "stop.fill", title: "Stop Casting", subtitle: "Disconnect from ${st.cast_device}",
                 kind: "action", arg1: "cast_stop", arg2: "", arg3: "", port: 0u64, busy: false, score: s2 + 75u64,
+            })
+        }
+        if !st.cast_next_title.is_empty() {
+            let sn = score_cmdk_match(ql, "Play Next Episode", st.cast_next_title, "next episode up next cast tv")
+            if sn > 0u64 {
+                raw.push(CmdKEntry {
+                    icon: "forward.end.fill", title: "Play Next Episode", subtitle: st.cast_next_title.clone(),
+                    kind: "action", arg1: "cast_next", arg2: "", arg3: "", port: 0u64, busy: false, score: sn + 72u64,
+                })
+            }
+        }
+    } else if st.last_cast.available && !st.last_cast.title.is_empty() {
+        let sr = score_cmdk_match(ql, "Continue Watching", "${st.last_cast.title} · ${torr_app.ipc.fmt_clock(st.last_cast.current_time)}", "resume continue watching last cast tv")
+        if sr > 0u64 {
+            raw.push(CmdKEntry {
+                icon: "play.circle.fill", title: "Continue Watching",
+                subtitle: "${trunc_label(st.last_cast.title, 34u64)} · ${torr_app.ipc.fmt_clock(st.last_cast.current_time)}",
+                kind: "action", arg1: "resume_last", arg2: "", arg3: "", port: 0u64, busy: false, score: sr + 78u64,
             })
         }
     }
@@ -1444,12 +1795,12 @@ priv fn build_cmdk_entries(st: AppState) -> Vec<CmdKEntry> {
     for i in 0u64..st.devices.len() {
         let d = st.devices[i]
         let sel = d.ip == st.target_ip
-        let sub = if sel { "Selected · ${d.ip}" } else if d.busy { "In use · ${d.ip}" } else { "Ready · ${d.ip}" }
-        let sc = score_cmdk_match(ql, d.name, sub, "tv cast chromecast output device")
+        let sub = if sel { "Selected · ${d.ip}" } else if d.protocol == "airplay" { "AirPlay · ${d.ip}" } else if d.busy { "In use · ${d.ip}" } else { "Ready · ${d.ip}" }
+        let sc = score_cmdk_match(ql, d.name, sub, "tv cast chromecast airplay output device")
         if sc > 0u64 {
             raw.push(CmdKEntry {
-                icon: "tv", title: d.name.clone(), subtitle: move sub,
-                kind: "tv", arg1: d.ip.clone(), arg2: d.name.clone(), arg3: d.status.clone(),
+                icon: if d.protocol == "airplay" { "airplayvideo" } else { "tv" }, title: d.name.clone(), subtitle: move sub,
+                kind: "tv", arg1: d.ip.clone(), arg2: d.name.clone(), arg3: "${d.protocol}|${d.status}",
                 port: d.port, busy: d.busy, score: sc + 30u64,
             })
         }
@@ -1518,6 +1869,22 @@ priv fn sanitize_menu_cell(s: str) -> str {
 }
 
 priv fn sync_status_bar(mut st: AppState) needs { torr_app.ipc.MacUiBridge } {
+    let mk_artist = if st.cast_airplay {
+        "AirPlay · ${st.cast_device}"
+    } else if !st.cast_device.is_empty() {
+        "Chromecast · ${st.cast_device}"
+    } else {
+        "TV Cast"
+    }
+    torr_app.ipc.media_keys_update(
+        st.cast_title,
+        mk_artist,
+        st.cast_duration,
+        st.cast_time,
+        st.cast_state == "PLAYING",
+        st.cast_active,
+        !st.cast_next_title.is_empty(),
+    )
     if st.status_handle == 0u64 { return }
     let mode: u64 = if st.cast_active { 2u64 } else if st.local_net_denied { 3u64 } else if st.dl_bps > 0u64 { 1u64 } else { 0u64 }
     let title = if st.dl_bps > 0u64 {
@@ -1557,16 +1924,19 @@ priv fn sync_status_bar(mut st: AppState) needs { torr_app.ipc.MacUiBridge } {
     }
 
     // Play On submenu
-    let is_tv = !st.target_ip.is_empty()
-    out.push_str("B\tPlay On\t${if is_tv { "tv" } else { "laptopcomputer" }}\n")
+    let is_tv = !st.target_ip.is_empty() || st.target_proto == "airplay"
+    out.push_str("B\tPlay On\t${if st.target_proto == "airplay" { "airplayvideo" } else if is_tv { "tv" } else { "laptopcomputer" }}\n")
     out.push_str("I\t30\t${if !is_tv { "1" } else { "0" }}\t1\t\t\tThis Mac\tlaptopcomputer\n")
     for i in 0u64..st.devices.len() {
         if i >= 12u64 { break }
         let d = st.devices[i]
         let sel = if d.ip == st.target_ip { "1" } else { "0" }
         let tag = 100u64 + i
-        out.push_str("I\t$tag\t$sel\t1\t\t\t${sanitize_menu_cell(d.name)}\ttv\n")
+        let ic = if d.protocol == "airplay" { "airplayvideo" } else { "tv" }
+        out.push_str("I\t$tag\t$sel\t1\t\t\t${sanitize_menu_cell(d.name)}\t$ic\n")
     }
+    let ap_ck = if st.target_proto == "airplay" && st.target_ip == "airplay" { "1" } else { "0" }
+    out.push_str("I\t31\t$ap_ck\t1\t\t\tAirPlay / Apple TV\tairplayvideo\n")
     out.push_str("S\n")
     out.push_str("I\t5\t0\t1\t\t\tScan Wi-Fi for TVs\tarrow.clockwise\n")
     out.push_str("E\n")
@@ -1620,17 +1990,22 @@ priv fn exec_cmdk_entry(
         st.target_ip = ""
         st.target_name = "This Mac"
         st.target_port = 0u64
+        st.target_proto = ""
         st.target_busy = false
         st.target_status = ""
         st.allow_busy_tv = false
         set_toast(mut st, "Output set to This Mac", false)
     } else if entry.kind == "tv" {
+        let psep = try { entry.arg3.find("|")? } catch { _ => entry.arg3.len() }
+        let proto = if psep < entry.arg3.len() { entry.arg3[0..psep].clone() } else { "chromecast" }
+        let tstatus = if psep + 1u64 < entry.arg3.len() { entry.arg3[(psep + 1u64)..entry.arg3.len()].clone() } else { "" }
         st.user_picked_output = true
         st.target_ip = entry.arg1.clone()
         st.target_name = entry.arg2.clone()
         st.target_port = entry.port
+        st.target_proto = move proto
         st.target_busy = entry.busy
-        st.target_status = entry.arg3.clone()
+        st.target_status = move tstatus
         st.allow_busy_tv = false
         set_toast(mut st, "Output set to ${entry.arg2}", false)
     } else if entry.kind == "action" {
@@ -1652,13 +2027,22 @@ priv fn exec_cmdk_entry(
             let is_paused = st.cast_state == "PAUSED"
             st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_control(if is_paused { 2u64 } else { 1u64 }, 0.0) }
             dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0, seek_seq: 0u64 })
         } else if entry.arg1 == "cast_stop" && st.cast_active {
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_control(6u64, 0.0) }
             st.cast_active = false
+            st.cast_airplay = false
+            st.cast_airplay_url = ""
             st.cast_state = "IDLE"
             st.pending_seek_secs = .None
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
             dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0, seek_seq: 0u64 })
+        } else if entry.arg1 == "cast_next" && st.cast_active {
+            dispatch_play_next_episode(mut st, tx)
+        } else if entry.arg1 == "resume_last" {
+            st.busy_action = "Resuming..."
+            dispatch_job(tx, WorkerJob.ResumeLastCast)
         } else if entry.arg1 == "open_perm" {
             st.perm_opened_settings = true
             let _ = torr_app.ipc.open_local_network_settings()
@@ -1728,16 +2112,20 @@ priv fn drain_native_events(
             let is_paused = st.cast_state == "PAUSED"
             st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_control(if is_paused { 2u64 } else { 1u64 }, 0.0) }
             dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0, seek_seq: 0u64 })
         } else if cmd == 11u64 && st.cast_active {
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_control(6u64, 0.0) }
             st.cast_active = false
+            st.cast_airplay = false
+            st.cast_airplay_url = ""
             st.cast_state = "IDLE"
             st.pending_seek_secs = .None
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
             dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0, seek_seq: 0u64 })
         } else if (cmd == 12u64 || cmd == 13u64) && st.cast_active {
             let delta = if cmd == 12u64 { -30.0 } else { 30.0 }
-            dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time + delta)
+            dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time + delta, true)
         } else if cmd == 20u64 && st.login_status != 3u64 {
             let want = st.login_status != 1u64
             if torr_app.ipc.login_item_set(want, wake_w) {
@@ -1748,9 +2136,20 @@ priv fn drain_native_events(
             st.target_ip = ""
             st.target_name = "This Mac"
             st.target_port = 0u64
+            st.target_proto = ""
             st.target_busy = false
             st.target_status = ""
             st.allow_busy_tv = false
+        } else if cmd == 31u64 {
+            st.user_picked_output = true
+            st.target_ip = "airplay"
+            st.target_name = "AirPlay"
+            st.target_port = 7000u64
+            st.target_proto = "airplay"
+            st.target_busy = false
+            st.target_status = ""
+            st.allow_busy_tv = false
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_show_picker(880.0, 48.0) }
         } else if cmd >= 100u64 && cmd < 120u64 {
             let idx = cmd - 100u64
             if idx < st.devices.len() {
@@ -1759,12 +2158,47 @@ priv fn drain_native_events(
                 st.target_ip = d.ip.clone()
                 st.target_name = d.name.clone()
                 st.target_port = d.port
+                st.target_proto = d.protocol.clone()
                 st.target_busy = d.busy
                 st.target_status = d.status.clone()
                 st.allow_busy_tv = false
             }
         } else if cmd == 99u64 {
             st.want_quit = true
+        }
+    }
+
+    // Drain macOS Media Keys / Control Center Now Playing remote commands
+    loop {
+        let (mk_cmd, mk_val) = torr_app.ipc.media_keys_poll()
+        if mk_cmd == 0u64 { break }
+        if !st.cast_active { continue }
+        if mk_cmd == 1u64 {
+            let is_paused = st.cast_state == "PAUSED"
+            st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_control(if is_paused { 2u64 } else { 1u64 }, 0.0) }
+            dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0, seek_seq: 0u64 })
+        } else if mk_cmd == 2u64 {
+            st.cast_state = "PLAYING"
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_control(2u64, 0.0) }
+            dispatch_job(tx, WorkerJob.CastControl { action: "resume", val: 0.0, seek_seq: 0u64 })
+        } else if mk_cmd == 3u64 {
+            st.cast_state = "PAUSED"
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            if st.cast_airplay { let _ = torr_app.ipc.airplay_control(1u64, 0.0) }
+            dispatch_job(tx, WorkerJob.CastControl { action: "pause", val: 0.0, seek_seq: 0u64 })
+        } else if mk_cmd == 4u64 {
+            let iv = if mk_val > 0.0 { mk_val } else { 15.0 }
+            dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time - iv, true)
+        } else if mk_cmd == 5u64 {
+            let iv = if mk_val > 0.0 { mk_val } else { 15.0 }
+            dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time + iv, true)
+        } else if mk_cmd == 6u64 {
+            dispatch_cast_seek(mut st, tx, seek_gen, mk_val, true)
+        } else if mk_cmd == 7u64 {
+            dispatch_play_next_episode(mut st, tx)
         }
     }
 }
@@ -1794,8 +2228,23 @@ priv fn handle_msg(
                 st.toast_ticks -= 1u64
                 if st.toast_ticks == 0u64 { st.toast_msg = "" }
             }
-            // Smooth local 1Hz Cast playback clock between background TV polls
-            if st.cast_active && st.cast_state == "PLAYING" && !st.scrub_dragging && st.pending_seek_secs.is_none() && st.busy_action != "Seeking..." {
+            // Poll native macOS AirPlay AVPlayer when casting over AirPlay; otherwise 1Hz Cast clock
+            if st.cast_active && st.cast_airplay {
+                let (ap_ok, ap_t, ap_dur, ap_st, ap_ext, _) = torr_app.ipc.airplay_poll()
+                if ap_ok {
+                    st.cast_airplay_ext = ap_ext
+                    if !st.scrub_dragging && st.pending_seek_secs.is_none() {
+                        st.cast_time = st.cast_hls_base + ap_t
+                    }
+                    if ap_dur > st.cast_duration { st.cast_duration = ap_dur }
+                    let s_lbl = if ap_st == 1u64 { "PLAYING" } else if ap_st == 3u64 { "BUFFERING" } else { "PAUSED" }
+                    st.cast_state = s_lbl.clone()
+                    st.cast_airplay_sync_tick += 1u64
+                    if st.cast_airplay_sync_tick % 3u64 == 0u64 {
+                        dispatch_job(tx, WorkerJob.AirPlaySync { current_time: ap_t, duration: st.cast_duration, state: move s_lbl })
+                    }
+                }
+            } else if st.cast_active && st.cast_state == "PLAYING" && !st.scrub_dragging && st.pending_seek_secs.is_none() && st.busy_action != "Seeking..." {
                 st.cast_time += 1.0
                 if st.cast_duration > 0.0 && st.cast_time > st.cast_duration {
                     st.cast_time = st.cast_duration
@@ -1807,7 +2256,7 @@ priv fn handle_msg(
                 if st.seek_settle_ticks > 0u64 {
                     st.seek_settle_ticks -= 1u64
                 } else {
-                    dispatch_cast_seek(mut st, tx, seek_gen, target_s)
+                    dispatch_cast_seek(mut st, tx, seek_gen, target_s, true)
                 }
             }
         },
@@ -1829,21 +2278,8 @@ priv fn handle_msg(
             st.show_output_menu = false
         },
         .ToggleCcMenu => {
-            if st.cast_subtitles.len() <= 1u64 {
-                let next_sub = if st.cast_active_sub > 0u64 {
-                    0u64
-                } else if !st.cast_subtitles.is_empty() {
-                    st.cast_subtitles[0].id
-                } else {
-                    1u64
-                }
-                st.cast_active_sub = next_sub
-                st.cast_optimistic_until_ns = std.perf.now_ns() + 2_000_000_000u64
-                dispatch_job(tx, WorkerJob.CastSubtitle { track_id: next_sub })
-            } else {
-                st.show_cc_menu = !st.show_cc_menu
-                if st.show_cc_menu { st.show_output_menu = false }
-            }
+            st.show_cc_menu = !st.show_cc_menu
+            if st.show_cc_menu { st.show_output_menu = false }
         },
         .CloseCcMenu => {
             st.show_cc_menu = false
@@ -1853,20 +2289,39 @@ priv fn handle_msg(
             st.target_ip = ""
             st.target_name = "This Mac"
             st.target_port = 0u64
+            st.target_proto = ""
             st.target_busy = false
             st.target_status = ""
             st.allow_busy_tv = false
             st.show_output_menu = false
         },
-        .SelectTv { ip, name, port, busy, status } => {
+        .SelectAirPlay => {
+            st.user_picked_output = true
+            st.target_ip = "airplay"
+            st.target_name = "AirPlay"
+            st.target_port = 7000u64
+            st.target_proto = "airplay"
+            st.target_busy = false
+            st.target_status = ""
+            st.allow_busy_tv = false
+            st.show_output_menu = false
+            if st.cast_airplay {
+                let _ = torr_app.ipc.airplay_show_picker(880.0, 48.0)
+            }
+        },
+        .SelectTv { ip, name, port, proto, busy, status } => {
             st.user_picked_output = true
             st.target_ip = move ip
             st.target_name = move name
             st.target_port = port
+            st.target_proto = move proto
             st.target_busy = busy
             st.target_status = move status
             st.allow_busy_tv = false
             st.show_output_menu = false
+        },
+        .OpenAirPlayPicker => {
+            let _ = torr_app.ipc.airplay_show_picker(860.0, 560.0)
         },
         .ToggleAllowBusy => { st.allow_busy_tv = !st.allow_busy_tv },
         .ScanDevices => {
@@ -1894,6 +2349,19 @@ priv fn handle_msg(
         .WatchInput => {
             let s = st.input_field.value.clone()
             launch_source_async(mut st, tx, s)
+        },
+        .ResumeLastCast => {
+            st.busy_action = "Resuming..."
+            dispatch_job(tx, WorkerJob.ResumeLastCast)
+        },
+        .TogglePinLibrary { dir, pinned } => {
+            for i in 0u64..st.library.len() {
+                if st.library[i].dir == dir {
+                    st.library[i].pinned = pinned
+                    break
+                }
+            }
+            dispatch_job(tx, WorkerJob.PinLibraryItem { dir: move dir, pinned })
         },
         .WatchTransfer { hash, content_kind } => {
             start_playback_request(mut st, tx, .Some(hash), .None, content_kind)
@@ -1945,14 +2413,22 @@ priv fn handle_msg(
         },
         .CastControl { action, val } => {
             if action == "seek" {
-                dispatch_cast_seek(mut st, tx, seek_gen, val)
+                dispatch_cast_seek(mut st, tx, seek_gen, val, true)
             } else {
                 st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-                if action == "pause" { st.cast_state = "PAUSED" }
-                else if action == "resume" { st.cast_state = "PLAYING" }
-                else if action == "stop" {
+                if action == "pause" {
+                    st.cast_state = "PAUSED"
+                    if st.cast_airplay { let _ = torr_app.ipc.airplay_control(1u64, 0.0) }
+                } else if action == "resume" {
+                    st.cast_state = "PLAYING"
+                    if st.cast_airplay { let _ = torr_app.ipc.airplay_control(2u64, 0.0) }
+                } else if action == "stop" {
+                    if st.cast_airplay { let _ = torr_app.ipc.airplay_control(6u64, 0.0) }
                     st.cast_active = false
+                    st.cast_airplay = false
+                    st.cast_airplay_url = ""
                     st.cast_state = "IDLE"
+                    st.last_cast.available = false
                     st.pending_seek_secs = .None
                 }
                 dispatch_job(tx, WorkerJob.CastControl { action: move action, val, seek_seq: 0u64 })
@@ -1999,10 +2475,12 @@ priv fn handle_msg(
             request_thumb_for(mut st, secs, thumb_req, thumb_tx)
         },
         .ScrubUp { secs, ratio } => {
+            let pre_s = st.scrub_pre_drag_secs
             st.scrub_dragging = false
             st.scrub_hover_secs = secs
             st.scrub_hover_ratio = ratio
-            dispatch_cast_seek(mut st, tx, seek_gen, secs)
+            st.last_pre_seek_secs = .Some(pre_s)
+            dispatch_cast_seek(mut st, tx, seek_gen, secs, false)
         },
         .ScrubCancel => {
             if st.scrub_dragging {
@@ -2016,25 +2494,119 @@ priv fn handle_msg(
                 let is_paused = st.cast_state == "PAUSED"
                 st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
                 st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+                if st.cast_airplay { let _ = torr_app.ipc.airplay_control(if is_paused { 2u64 } else { 1u64 }, 0.0) }
                 dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0, seek_seq: 0u64 })
             }
         },
         .CastSeekDelta { delta } => {
             if st.cast_active {
-                dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time + delta)
+                dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time + delta, true)
+            }
+        },
+        .CastUndoSeek => {
+            if st.cast_active {
+                if st.last_pre_seek_secs is .Some(prev_t) {
+                    let cur_t = st.cast_time
+                    st.last_pre_seek_secs = .Some(cur_t)
+                    dispatch_cast_seek(mut st, tx, seek_gen, prev_t, false)
+                    set_toast(mut st, "Undid seek to ${torr_app.ipc.fmt_clock(prev_t)}", false)
+                }
+            }
+        },
+        .CastJumpTenth { tenth } => {
+            if st.cast_active && st.cast_duration > 1.0 && tenth <= 9u64 {
+                let target = (tenth.to_f64() / 10.0) * st.cast_duration
+                dispatch_cast_seek(mut st, tx, seek_gen, target, true)
+            }
+        },
+        .CastChapterJump { dir } => {
+            if st.cast_active && !st.cast_chapters.is_empty() {
+                let target_opt: Option<(f64, str)> = .None
+                if dir > 0i64 {
+                    for ci in 0u64..st.cast_chapters.len() {
+                        if st.cast_chapters[ci].start > st.cast_time + 2.0 {
+                            target_opt = .Some((st.cast_chapters[ci].start, st.cast_chapters[ci].title.clone()))
+                            break
+                        }
+                    }
+                } else {
+                    let best_idx: Option<u64> = .None
+                    for ci in 0u64..st.cast_chapters.len() {
+                        if st.cast_chapters[ci].start < st.cast_time - 4.0 {
+                            best_idx = .Some(ci)
+                        }
+                    }
+                    if best_idx is .Some(bi) {
+                        target_opt = .Some((st.cast_chapters[bi].start, st.cast_chapters[bi].title.clone()))
+                    } else {
+                        target_opt = .Some((0.0, st.cast_chapters[0].title.clone()))
+                    }
+                }
+                if target_opt is .Some((ts, cname)) {
+                    dispatch_cast_seek(mut st, tx, seek_gen, ts, true)
+                    set_toast(mut st, "Chapter: ${trunc_label(cname, 36u64)}", false)
+                }
+            }
+        },
+        .CastPlayNext => {
+            if st.cast_active && !st.cast_next_title.is_empty() {
+                dispatch_play_next_episode(mut st, tx)
             }
         },
         .CastSubtitleToggle => {
-            let next_sub = if st.cast_active_sub > 0u64 { 0u64 } else { 1u64 }
+            let next_sub = if st.cast_active_sub > 0u64 {
+                0u64
+            } else if !st.cast_subtitles.is_empty() {
+                st.cast_subtitles[0].id
+            } else {
+                1u64
+            }
             st.cast_active_sub = next_sub
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_000_000_000u64
             dispatch_job(tx, WorkerJob.CastSubtitle { track_id: next_sub })
+            set_toast(mut st, if next_sub > 0u64 { "Subtitles on" } else { "Subtitles off" }, false)
         },
         .CastSubtitleSelect { track_id } => {
-            st.show_cc_menu = false
             st.cast_active_sub = track_id
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
             dispatch_job(tx, WorkerJob.CastSubtitle { track_id })
+        },
+        .CastSubOffset { delta, reset } => {
+            if st.cast_active {
+                let next_off = if reset { 0.0 } else { st.cast_sub_offset + delta }
+                let clamped = if next_off < -30.0 { -30.0 } else if next_off > 30.0 { 30.0 } else { next_off }
+                st.cast_sub_offset = clamped
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+                dispatch_job(tx, WorkerJob.CastSubOffset { delta, reset })
+                let sign = if clamped > 0.01 { "+" } else { "" }
+                set_toast(mut st, "Subtitle sync: ${sign}${torr_app.ipc.format_f64_2(clamped)}s", false)
+            }
+        },
+        .CastSubScale { scale } => {
+            if st.cast_active {
+                st.cast_sub_scale = scale
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+                dispatch_job(tx, WorkerJob.CastSubScale { scale })
+            }
+        },
+        .CastAudioSelect { ord } => {
+            if st.cast_active {
+                st.cast_active_audio = ord
+                st.busy_action = "Switching audio..."
+                st.show_cc_menu = false
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 10_000_000_000u64
+                dispatch_job(tx, WorkerJob.CastAudio { ord, passthrough: st.cast_audio_passthrough })
+            }
+        },
+        .CastAudioPassthroughToggle => {
+            if st.cast_active {
+                let next_pt = !st.cast_audio_passthrough
+                st.cast_audio_passthrough = next_pt
+                st.busy_action = "Switching audio..."
+                st.show_cc_menu = false
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 10_000_000_000u64
+                dispatch_job(tx, WorkerJob.CastAudio { ord: st.cast_active_audio, passthrough: next_pt })
+            }
         },
         .OpenLocalNetSettings => {
             st.perm_opened_settings = true
@@ -2274,6 +2846,20 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods {}, Msg.CastTogglePlayPause)
         v.key(ui.KeyIn.Left, ui.Mods {}, Msg.CastSeekDelta { delta: -15.0 })
         v.key(ui.KeyIn.Right, ui.Mods {}, Msg.CastSeekDelta { delta: 15.0 })
+        v.key(ui.KeyIn.Left, ui.Mods { shift: true }, Msg.CastSeekDelta { delta: -60.0 })
+        v.key(ui.KeyIn.Right, ui.Mods { shift: true }, Msg.CastSeekDelta { delta: 60.0 })
+        v.key(ui.KeyIn.Left, ui.Mods { opt: true }, Msg.CastChapterJump { dir: -1i64 })
+        v.key(ui.KeyIn.Right, ui.Mods { opt: true }, Msg.CastChapterJump { dir: 1i64 })
+        v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.CastUndoSeek)
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods {}, Msg.CastSubtitleToggle)
+        v.key(ui.KeyIn.Char { ch: 91u32 }, ui.Mods {}, Msg.CastSubOffset { delta: -0.25, reset: false })
+        v.key(ui.KeyIn.Char { ch: 93u32 }, ui.Mods {}, Msg.CastSubOffset { delta: 0.25, reset: false })
+        if !st.cast_next_title.is_empty() {
+            v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods {}, Msg.CastPlayNext)
+        }
+        for d in 0u64..10u64 {
+            v.key(ui.KeyIn.Char { ch: (48u64 + d).to_u32() }, ui.Mods {}, Msg.CastJumpTenth { tenth: d })
+        }
     }
 
     let anim = !st.reduce_motion
@@ -2414,7 +3000,8 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
     })
     let st_scroll = v.style(ui.Style { overscroll: .Stretch })
 
-    let is_tv = !st.target_ip.is_empty()
+    let is_tv = !st.target_ip.is_empty() || st.target_proto == "airplay"
+    let is_airplay_target = st.target_proto == "airplay"
     let is_busy = !st.busy_action.is_empty()
     let out_label = if is_tv { st.target_name } else { "This Mac" }
     let watch_lbl = if st.transfers.is_empty() { "Downloads" } else { "Downloads (${st.transfers.len()})" }
@@ -2449,9 +3036,10 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                     })
                     v.on_click(Msg.ToggleCmdK)
                     v.row("out-pick", ui.Box { style: if is_tv { st_out_btn_tv } else { st_out_btn }, w: .Hug, h: .Hug, align: .Center, gap: 7.0 }, { mut v =>
-                        draw_icon(mut v, "out-ic", if is_tv { "tv" } else { "laptopcomputer" }, 13.0, if is_tv { c_crimson_hi() } else { c_sub() })
+                        let out_ic = if is_airplay_target { "airplayvideo" } else if is_tv { "tv" } else { "laptopcomputer" }
+                        draw_icon(mut v, "out-ic", out_ic, 13.0, if is_tv { c_crimson_hi() } else { c_sub() })
                         v.text("out-nm", out_label, st_btn_txt)
-                        if st.cast_active && is_tv && st.cast_device == st.target_name {
+                        if st.cast_active && is_tv && (st.cast_device == st.target_name || (st.cast_airplay && is_airplay_target)) {
                             v.rect("out-live", ui.Box { style: st_dot_red, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
                         }
                         draw_icon(mut v, "out-ch", "chevron.down", 10.0, c_muted())
@@ -2504,6 +3092,21 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
             // ---- MAIN STAGE ----
             if st.active_tab == 0u8 && st.transfers.is_empty() {
                 v.col("hero-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(24.0, 20.0), gap: 16.0 }, { mut v =>
+                    if !st.cast_active && st.last_cast.available && !st.last_cast.title.is_empty() {
+                        v.row("cw-hero", ui.Box { style: st_card, w: .Fixed { pt: 700.0 }, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, { mut v =>
+                            v.row("cw-l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 11.0 }, { mut v =>
+                                draw_icon(mut v, "cw-ic", "play.circle.fill", 20.0, c_crimson_hi())
+                                v.col("cw-c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, { mut v =>
+                                    v.text("cw-k", "CONTINUE WATCHING", st_muted_txt)
+                                    v.text("cw-t", trunc_label(st.last_cast.title, 48u64), st_h2)
+                                    let dur_s = if st.last_cast.duration > 1.0 { " / ${torr_app.ipc.fmt_clock(st.last_cast.duration)}" } else { "" }
+                                    let dev_s = if st.last_cast.device_name.is_empty() { "" } else { " · ${st.last_cast.device_name}" }
+                                    v.text("cw-m", "${torr_app.ipc.fmt_clock(st.last_cast.current_time)}$dur_s$dev_s", st_sub_txt)
+                                })
+                            })
+                            v.button_styled("cw-btn", "Resume", st_sm_red, Msg.ResumeLastCast)
+                        })
+                    }
                     v.col("hero", ui.Box { style: st_stage, w: .Fixed { pt: 700.0 }, h: .Hug, align: .Center, gap: 16.0 }, { mut v =>
                         draw_app_icon(mut v, "hero-logo", 68.0)
                         v.col("hero-copy", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }, { mut v =>
@@ -2569,15 +3172,16 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 for i in 0u64..st.devices.len() {
                                     let d = st.devices[i]
                                     let sel = d.ip == st.target_ip
-                                    let sub_lbl = if d.busy { "Currently playing" } else { "Ready" }
+                                    let is_ap = d.protocol == "airplay"
+                                    let sub_lbl = if is_ap { "AirPlay" } else if d.busy { "Currently playing" } else { "Ready" }
                                     v.row("dp-tv-$i", ui.Box { style: if sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, gap: 9.0 }, { mut v =>
-                                        draw_icon(mut v, "dpt-i-$i", "tv", 15.0, if sel { c_crimson_hi() } else { c_sub() })
+                                        draw_icon(mut v, "dpt-i-$i", if is_ap { "airplayvideo" } else { "tv" }, 15.0, if sel { c_crimson_hi() } else { c_sub() })
                                         v.col("dpt-c-$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
                                             v.text("dpt-n-$i", d.name, st_label)
                                             v.text("dpt-s-$i", sub_lbl, if d.busy { st_amber_txt } else { st_green_txt })
                                         })
                                     })
-                                    v.on_click(Msg.SelectTv { ip: d.ip.clone(), name: d.name.clone(), port: d.port, busy: d.busy, status: d.status.clone() })
+                                    v.on_click(Msg.SelectTv { ip: d.ip.clone(), name: d.name.clone(), port: d.port, proto: d.protocol.clone(), busy: d.busy, status: d.status.clone() })
                                 }
                             })
 
@@ -2640,6 +3244,21 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                     if st.active_tab == 0u8 {
                         v.row("q-center", ui.Box { w: .Fill, h: .Hug, justify: .Center }, { mut v =>
                             v.col("q-wrap", ui.Box { w: .Fill, max_w: 820.0, h: .Hug, gap: 14.0 }, { mut v =>
+                                if !st.cast_active && st.last_cast.available && !st.last_cast.title.is_empty() {
+                                    v.row("cw-q", ui.Box { style: st_card, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, { mut v =>
+                                        v.row("cw-ql", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 11.0 }, { mut v =>
+                                            draw_icon(mut v, "cw-qic", "play.circle.fill", 19.0, c_crimson_hi())
+                                            v.col("cw-qc", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
+                                                v.text("cw-qk", "CONTINUE WATCHING", st_muted_txt)
+                                                v.text("cw-qt", trunc_label(st.last_cast.title, 54u64), st_h2)
+                                                let dur_s = if st.last_cast.duration > 1.0 { " / ${torr_app.ipc.fmt_clock(st.last_cast.duration)}" } else { "" }
+                                                let dev_s = if st.last_cast.device_name.is_empty() { "" } else { " · ${st.last_cast.device_name}" }
+                                                v.text("cw-qm", "${torr_app.ipc.fmt_clock(st.last_cast.current_time)}$dur_s$dev_s", st_sub_txt)
+                                            })
+                                        })
+                                        v.button_styled("cw-qbtn", "Resume", st_sm_red, Msg.ResumeLastCast)
+                                    })
+                                }
 
                                 for i in 0u64..st.transfers.len() {
                                     let t = st.transfers[i]
@@ -2761,6 +3380,16 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                             })
                                         })
                                         v.row("li-r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                                            if !item.dir.is_empty() {
+                                                let st_pin_on = v.style(ui.Style {
+                                                    bg: .Some(c_crimson_soft()), hover_bg: .Some(ui.Color.from_rgb(0xe5283bu32, 0.24)),
+                                                    border: .Some(c_crimson_ring()), border_w: 1.0,
+                                                    radius: 7.5, corners: .Squircle, pad: ui.Insets.xy(10.0, 6.0),
+                                                    color: .Some(c_white()), font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM },
+                                                    text_trim: .Cap,
+                                                })
+                                                v.button_styled("li-pin", if item.pinned { "Pinned" } else { "Pin" }, if item.pinned { st_pin_on } else { st_sm_btn }, Msg.TogglePinLibrary { dir: item.dir.clone(), pinned: !item.pinned })
+                                            }
                                             if act_lbl != "Open Folder" && (!item.main_file.is_empty() || !item.dir.is_empty()) {
                                                 let reveal_p = if !item.main_file.is_empty() { item.main_file.clone() } else { item.dir.clone() }
                                                 v.button_styled("li-fd", "Finder", st_sm_btn, Msg.RevealPath { path: move reveal_p, select_file: true })
@@ -2839,6 +3468,19 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                                 })
                                                 v.rect("scrub-fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fl_st })
                                             }
+                                            // Subtle chapter notch ticks along the timeline
+                                            if !st.cast_chapters.is_empty() {
+                                                let ch_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x09090bu32, 0.85)) })
+                                                for ci in 0u64..st.cast_chapters.len() {
+                                                    let cs = st.cast_chapters[ci].start
+                                                    if cs > 2.0 && cs < dur_f - 2.0 {
+                                                        let cx = scrub_w * ui.clamp01((cs / dur_f).to_f32())
+                                                        v.row("ch-tk-$ci", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: cx, top: 0.0, right: 0.0, bottom: 0.0 } }, { mut v =>
+                                                            v.rect("ch-b-$ci", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fill, style: ch_st })
+                                                        })
+                                                    }
+                                                }
+                                            }
                                         })
                                     })
                                     // Subtle white hairline tick at hover position when hovering without dragging
@@ -2909,18 +3551,23 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                     }
                     v.row("rem-bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, { mut v =>
                         v.row("rem-l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }, { mut v =>
-                            draw_icon(mut v, "rem-ic", "tv.fill", 15.0, c_crimson_hi())
+                            draw_icon(mut v, "rem-ic", if st.cast_airplay { "airplayvideo" } else { "tv.fill" }, 15.0, c_crimson_hi())
                             v.col("rem-info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
                                 v.text("rem-t", st.cast_title, st_label)
-                                let state_lbl = if st.busy_action == "Seeking..." { "Seeking..." } else if st.cast_state == "PAUSED" { "Paused" } else if st.cast_state == "PREPARING" { "Connecting" } else if st.cast_state == "BUFFERING" { "Buffering" } else if st.cast_state == "PLAYING" { "Playing" } else { st.cast_state }
-                                let sub_line = if st.cast_state == "PREPARING" {
-                                    "${st.cast_device} · Connecting..."
-                                } else if st.cast_state == "BUFFERING" && st.cast_time < 1.0 {
-                                    "${st.cast_device} · Buffering..."
-                                } else if st.cast_duration > 0.0 {
-                                    "${st.cast_device} · $state_lbl"
+                                let state_lbl = if st.busy_action == "Seeking..." { "Seeking..." } else if st.busy_action == "Switching audio..." { "Switching audio..." } else if st.cast_state == "PAUSED" { "Paused" } else if st.cast_state == "PREPARING" { "Connecting" } else if st.cast_state == "BUFFERING" { "Buffering" } else if st.cast_state == "PLAYING" { "Playing" } else { st.cast_state }
+                                let dev_lbl = if st.cast_airplay {
+                                    if st.cast_airplay_ext { "AirPlay TV" } else { "AirPlay" }
                                 } else {
-                                    "${st.cast_device} · $state_lbl · ${torr_app.ipc.fmt_clock(st.cast_time)}"
+                                    st.cast_device.clone()
+                                }
+                                let sub_line = if st.cast_state == "PREPARING" {
+                                    "$dev_lbl · Connecting..."
+                                } else if st.cast_state == "BUFFERING" && st.cast_time < 1.0 {
+                                    "$dev_lbl · Buffering..."
+                                } else if st.cast_duration > 0.0 {
+                                    "$dev_lbl · $state_lbl"
+                                } else {
+                                    "$dev_lbl · $state_lbl · ${torr_app.ipc.fmt_clock(st.cast_time)}"
                                 }
                                 v.text("rem-s", sub_line, st_muted_txt)
                             })
@@ -2932,7 +3579,22 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             v.button_styled("rb-bk", "-30s", st_sm_btn, Msg.CastControl { action: "seek", val: seek_back })
                             v.button_styled("rb-pp", if paused { "Play" } else { "Pause" }, st_sm_btn, Msg.CastControl { action: if paused { "resume" } else { "pause" }, val: 0.0 })
                             v.button_styled("rb-fw", "+30s", st_sm_btn, Msg.CastControl { action: "seek", val: seek_fwd })
-                            if st.cast_sub_count > 0u64 {
+                            if !st.cast_next_title.is_empty() {
+                                v.button_styled("rb-nxt", "Next", st_sm_btn, Msg.CastPlayNext)
+                            }
+                            if st.cast_airplay {
+                                v.button_styled("rb-ap", "AirPlay", st_sm_btn, Msg.OpenAirPlayPicker)
+                            }
+                            let has_51 = false
+                            for ai in 0u64..st.cast_audio_tracks.len() {
+                                let ac = st.cast_audio_tracks[ai].codec
+                                if ac == "ac3" || ac == "eac3" || st.cast_audio_tracks[ai].channels > 2u64 {
+                                    has_51 = true
+                                    break
+                                }
+                            }
+                            let show_tracks_btn = st.cast_sub_count > 0u64 || st.cast_audio_tracks.len() > 1u64 || has_51
+                            if show_tracks_btn {
                                 let st_cc_on = v.style(ui.Style {
                                     bg: .Some(c_crimson_soft()), hover_bg: .Some(ui.Color.from_rgb(0xe5283bu32, 0.24)),
                                     border: .Some(c_crimson_ring()), border_w: 1.0,
@@ -2940,8 +3602,14 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                     color: .Some(c_white()), font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD },
                                     text_trim: .Cap,
                                 })
-                                let cc_lbl = if st.cast_active_sub > 0u64 { "CC On" } else { "CC" }
-                                v.button_styled("rb-cc", cc_lbl, if st.cast_active_sub > 0u64 { st_cc_on } else { st_sm_btn }, Msg.ToggleCcMenu)
+                                let cc_lbl = if st.cast_active_sub > 0u64 {
+                                    "CC On"
+                                } else if st.cast_sub_count > 0u64 {
+                                    "CC"
+                                } else {
+                                    "Audio"
+                                }
+                                v.button_styled("rb-cc", cc_lbl, if st.cast_active_sub > 0u64 || st.cast_audio_passthrough { st_cc_on } else { st_sm_btn }, Msg.ToggleCcMenu)
                             }
                             v.button_styled("rb-stop", "Stop", st_sm_red, Msg.CastControl { action: "stop", val: 0.0 })
                         })
@@ -3005,9 +3673,12 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             for i in 0u64..st.devices.len() {
                                 let d = st.devices[i]
                                 let sel = d.ip == st.target_ip
+                                let is_ap = d.protocol == "airplay"
                                 let is_our_tv = (st.cast_active && d.ip == st.cast_device_ip) || d.status.starts_with("Casting:") || d.status == "Default Media Receiver"
                                 let sub_lbl = if is_our_tv {
                                     if st.cast_state == "PAUSED" { "Paused here" } else if st.cast_state == "PREPARING" { "Connecting..." } else { "Playing here" }
+                                } else if is_ap {
+                                    "AirPlay"
                                 } else if d.busy {
                                     if d.status.is_empty() { "In use" } else { trunc_label(d.status, 28u64) }
                                 } else {
@@ -3016,7 +3687,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 let sub_st = if is_our_tv { st_sel_sub } else if d.busy { st_amber_txt } else { st_green_txt }
                                 v.row("tp-tv-$i", ui.Box { style: if sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
                                     v.row("tp-tl-$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }, { mut v =>
-                                        draw_icon(mut v, "tp-ti-$i", "tv", 14.0, if sel { c_crimson_hi() } else { c_sub() })
+                                        draw_icon(mut v, "tp-ti-$i", if is_ap { "airplayvideo" } else { "tv" }, 14.0, if sel { c_crimson_hi() } else { c_sub() })
                                         v.col("tp-tc-$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
                                             v.text("tp-tn-$i", d.name, st_label)
                                             v.text("tp-ts-$i", sub_lbl, sub_st)
@@ -3028,8 +3699,21 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                         v.rect("tp-dot-$i", ui.Box { style: if d.busy && !is_our_tv { st_dot_amber } else { st_dot_green }, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
                                     }
                                 })
-                                v.on_click(Msg.SelectTv { ip: d.ip.clone(), name: d.name.clone(), port: d.port, busy: d.busy, status: d.status.clone() })
+                                v.on_click(Msg.SelectTv { ip: d.ip.clone(), name: d.name.clone(), port: d.port, proto: d.protocol.clone(), busy: d.busy, status: d.status.clone() })
                             }
+
+                            let ap_generic_sel = st.target_proto == "airplay" && st.target_ip == "airplay"
+                            v.row("tp-ap", ui.Box { style: if ap_generic_sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                                v.row("tp-apl", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }, { mut v =>
+                                    draw_icon(mut v, "tp-api", "airplayvideo", 14.0, if ap_generic_sel { c_crimson_hi() } else { c_sub() })
+                                    v.col("tp-apc", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
+                                        v.text("tp-apn", "AirPlay / Apple TV", st_label)
+                                        v.text("tp-aps", "Choose via macOS AirPlay picker", if ap_generic_sel { st_sel_sub } else { st_muted_txt })
+                                    })
+                                })
+                                if ap_generic_sel { draw_icon(mut v, "tp-apck", "checkmark", 12.0, c_crimson_hi()) }
+                            })
+                            v.on_click(Msg.SelectAirPlay)
 
                             if is_tv && st.target_busy && !is_our_cast_target(st) {
                                 v.row("tp-busy", ui.Box { style: st_warn_bar, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
@@ -3171,12 +3855,23 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             v.text("thumb-jmp", "Stream", jump_txt_st)
                         }
                     })
+                    if !st.cast_chapters.is_empty() {
+                        let hov_ch = ""
+                        for ci in 0u64..st.cast_chapters.len() {
+                            if st.scrub_hover_secs >= st.cast_chapters[ci].start {
+                                hov_ch = st.cast_chapters[ci].title.clone()
+                            }
+                        }
+                        if !hov_ch.is_empty() {
+                            v.text("thumb-ch", trunc_label(hov_ch, 24u64), st_muted_txt)
+                        }
+                    }
                 })
             })
         }
 
-        // ---- FLOATING SUBTITLES (CC) TRACK PICKER POPOVER ----
-        if st.show_cc_menu && st.cast_active && !st.cast_subtitles.is_empty() {
+        // ---- FLOATING SUBTITLES & AUDIO POPOVER ----
+        if st.show_cc_menu && st.cast_active {
             let scrim_cc = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.14)) })
             let pop_cc = v.style(ui.Style {
                 overlay: true, blocks_input: true, frost: 0.88,
@@ -3185,6 +3880,16 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                 shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.48,
                 fade_enter: anim, fade_exit: anim, enter_dy: dy_sm,
             })
+            let st_chip_on = v.style(ui.Style {
+                bg: .Some(c_crimson_soft()), border: .Some(c_crimson_ring()), border_w: 1.0,
+                radius: 6.0, corners: .Squircle, pad: ui.Insets.xy(8.0, 4.0),
+                color: .Some(c_white()), font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD }, text_trim: .Cap,
+            })
+            let st_chip_off = v.style(ui.Style {
+                bg: .Some(c_input()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0,
+                radius: 6.0, corners: .Squircle, pad: ui.Insets.xy(8.0, 4.0),
+                color: .Some(c_sub()), font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM }, text_trim: .Cap,
+            })
             v.stack("cc-popover-layer", ui.Box { style: scrim_cc, w: .Fill, h: .Fill }, { mut v =>
                 v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseCcMenu)
                 v.rect("cc-scrim", ui.Box { w: .Fill, h: .Fill })
@@ -3192,29 +3897,92 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                 v.decorative()
 
                 v.col("cc-pop-pos", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .End, pad: ui.Insets { left: 16.0, top: 16.0, right: 64.0, bottom: 72.0 } }, { mut v =>
-                    v.col("cc-pop-panel", ui.Box { style: pop_cc, w: .Fixed { pt: 260.0 }, h: .Hug, gap: 4.0 }, { mut v =>
-                        v.row("cc-hdr", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 2.0) }, { mut v =>
-                            v.text("cc-t", "SUBTITLES", st_muted_txt)
-                        })
-                        let off_sel = st.cast_active_sub == 0u64
-                        v.row("cc-off", ui.Box { style: if off_sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
-                            v.text("cc-off-t", "Off", st_label)
-                            if off_sel { draw_icon(mut v, "cc-off-ck", "checkmark", 12.0, c_crimson_hi()) }
-                        })
-                        v.on_click(Msg.CastSubtitleSelect { track_id: 0u64 })
-                        for i in 0u64..st.cast_subtitles.len() {
-                            let tr = st.cast_subtitles[i]
-                            let sel = st.cast_active_sub == tr.id
-                            let lbl = if tr.language.is_empty() || tr.language == "und" {
-                                trunc_label(tr.name, 28u64)
-                            } else {
-                                "${trunc_label(tr.name, 22u64)} (${tr.language})"
-                            }
-                            v.row("cc-tr-$i", ui.Box { style: if sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
-                                v.text("cc-tn-$i", lbl, st_label)
-                                if sel { draw_icon(mut v, "cc-ck-$i", "checkmark", 12.0, c_crimson_hi()) }
+                    v.col("cc-pop-panel", ui.Box { style: pop_cc, w: .Fixed { pt: 296.0 }, h: .Hug, gap: 6.0 }, { mut v =>
+                        if !st.cast_subtitles.is_empty() {
+                            v.row("cc-hdr", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 2.0) }, { mut v =>
+                                v.text("cc-t", "SUBTITLES", st_muted_txt)
                             })
-                            v.on_click(Msg.CastSubtitleSelect { track_id: tr.id })
+                            let off_sel = st.cast_active_sub == 0u64
+                            v.row("cc-off", ui.Box { style: if off_sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                                v.text("cc-off-t", "Off", st_label)
+                                if off_sel { draw_icon(mut v, "cc-off-ck", "checkmark", 12.0, c_crimson_hi()) }
+                            })
+                            v.on_click(Msg.CastSubtitleSelect { track_id: 0u64 })
+                            let max_s = if st.cast_subtitles.len() > 7u64 { 7u64 } else { st.cast_subtitles.len() }
+                            for i in 0u64..max_s {
+                                let tr = st.cast_subtitles[i]
+                                let sel = st.cast_active_sub == tr.id
+                                let lbl = if tr.language.is_empty() || tr.language == "und" {
+                                    trunc_label(tr.name, 28u64)
+                                } else {
+                                    "${trunc_label(tr.name, 22u64)} (${tr.language})"
+                                }
+                                v.row("cc-tr-$i", ui.Box { style: if sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                                    v.text("cc-tn-$i", lbl, st_label)
+                                    if sel { draw_icon(mut v, "cc-ck-$i", "checkmark", 12.0, c_crimson_hi()) }
+                                })
+                                v.on_click(Msg.CastSubtitleSelect { track_id: tr.id })
+                            }
+                            // Subtitle size (S / M / L / XL)
+                            v.row("cc-sz-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(4.0, 2.0) }, { mut v =>
+                                v.text("cc-sz-l", "Size", st_muted_txt)
+                                v.row("cc-sz-bs", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }, { mut v =>
+                                    v.button_styled("cc-s1", "S", if st.cast_sub_scale < 0.92 { st_chip_on } else { st_chip_off }, Msg.CastSubScale { scale: 0.85 })
+                                    v.button_styled("cc-s2", "M", if st.cast_sub_scale >= 0.92 && st.cast_sub_scale < 1.08 { st_chip_on } else { st_chip_off }, Msg.CastSubScale { scale: 1.0 })
+                                    v.button_styled("cc-s3", "L", if st.cast_sub_scale >= 1.08 && st.cast_sub_scale < 1.30 { st_chip_on } else { st_chip_off }, Msg.CastSubScale { scale: 1.15 })
+                                    v.button_styled("cc-s4", "XL", if st.cast_sub_scale >= 1.30 { st_chip_on } else { st_chip_off }, Msg.CastSubScale { scale: 1.45 })
+                                })
+                            })
+                            // Live WebVTT subtitle timing nudge ([ / ])
+                            let off_sign = if st.cast_sub_offset > 0.01 { "+" } else { "" }
+                            let off_lbl = "${off_sign}${torr_app.ipc.format_f64_2(st.cast_sub_offset)}s"
+                            v.row("cc-of-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(4.0, 2.0) }, { mut v =>
+                                v.text("cc-of-l", "Sync", st_muted_txt)
+                                v.row("cc-of-bs", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }, { mut v =>
+                                    v.button_styled("cc-om", "-0.25s", st_chip_off, Msg.CastSubOffset { delta: -0.25, reset: false })
+                                    v.button_styled("cc-or", off_lbl, if st.cast_sub_offset > 0.01 || st.cast_sub_offset < -0.01 { st_chip_on } else { st_chip_off }, Msg.CastSubOffset { delta: 0.0, reset: true })
+                                    v.button_styled("cc-op", "+0.25s", st_chip_off, Msg.CastSubOffset { delta: 0.25, reset: false })
+                                })
+                            })
+                        }
+
+                        if !st.cast_audio_tracks.is_empty() {
+                            if !st.cast_subtitles.is_empty() {
+                                v.rect("cc-aud-sep", ui.Box { style: st_line, w: .Fill, h: .Fixed { pt: 1.0 } })
+                            }
+                            v.row("aud-hdr", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 2.0) }, { mut v =>
+                                v.text("aud-t", "AUDIO", st_muted_txt)
+                            })
+                            let max_a = if st.cast_audio_tracks.len() > 6u64 { 6u64 } else { st.cast_audio_tracks.len() }
+                            let active_can_pt = false
+                            for i in 0u64..max_a {
+                                let at = st.cast_audio_tracks[i]
+                                let sel = st.cast_active_audio == at.ord
+                                if sel && (at.codec == "ac3" || at.codec == "eac3") {
+                                    active_can_pt = true
+                                }
+                                let ch_lbl = if at.channels >= 6u64 { "5.1" } else if at.channels == 2u64 { "2.0" } else { "${at.channels}ch" }
+                                let base_nm = if !at.title.is_empty() {
+                                    trunc_label(at.title, 20u64)
+                                } else if !at.language.is_empty() && at.language != "und" {
+                                    at.language.clone()
+                                } else {
+                                    "Track ${at.ord + 1u64}"
+                                }
+                                let albl = "$base_nm · ${at.codec} $ch_lbl"
+                                v.row("aud-tr-$i", ui.Box { style: if sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                                    v.text("aud-tn-$i", albl, st_label)
+                                    if sel { draw_icon(mut v, "aud-ck-$i", "checkmark", 12.0, c_crimson_hi()) }
+                                })
+                                v.on_click(Msg.CastAudioSelect { ord: at.ord })
+                            }
+                            if active_can_pt || st.cast_audio_passthrough {
+                                v.row("aud-pt", ui.Box { style: if st.cast_audio_passthrough { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                                    v.text("aud-pt-t", "5.1 AC-3/EAC-3 Passthrough", st_label)
+                                    if st.cast_audio_passthrough { draw_icon(mut v, "aud-pt-ck", "checkmark", 12.0, c_crimson_hi()) }
+                                })
+                                v.on_click(Msg.CastAudioPassthroughToggle)
+                            }
                         }
                     })
                 })
@@ -3282,6 +4050,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
     let status_h = torr_app.ipc.status_open(wake_w)
     defer torr_app.ipc.status_close(status_h)
     defer torr_app.ipc.detach_file_drop()
+    torr_app.ipc.media_keys_init(wake_w)
 
     let st = AppState {
         sock_path: sock.clone(),
@@ -3310,6 +4079,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
         target_ip: "",
         target_name: "This Mac",
         target_port: 0u64,
+        target_proto: "",
         target_busy: false,
         target_status: "",
         allow_busy_tv: false,
@@ -3317,6 +4087,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
         transfers: [],
         devices: [],
         library: [],
+        last_cast: LastCastSnap { available: false, title: "", device_name: "", current_time: 0.0, duration: 0.0 },
         cast_active: false,
         cast_device: "",
         cast_device_ip: "",
@@ -3329,7 +4100,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
         cast_streaming: false,
         cast_sub_count: 0u64,
         cast_active_sub: 0u64,
+        cast_sub_offset: 0.0,
+        cast_sub_scale: 1.15,
         cast_subtitles: [],
+        cast_audio_tracks: [],
+        cast_active_audio: 0u64,
+        cast_audio_passthrough: false,
+        cast_chapters: [],
+        cast_airplay: false,
+        cast_airplay_url: "",
+        cast_airplay_ext: false,
+        cast_airplay_sync_tick: 0u64,
+        cast_next_title: "",
+        cast_next_path: "",
+        cast_next_torrent: "",
+        cast_next_file_idx: .None,
+        last_pre_seek_secs: .None,
         cast_optimistic_until_ns: 0u64,
         pending_seek_secs: .None,
         seek_settle_ticks: 0u64,
