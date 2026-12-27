@@ -9,6 +9,38 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cd "$ROOT"
 
+detect_codesign_identity() {
+    if [[ -n "${CODESIGN_ID:-}" ]]; then
+        printf '%s' "$CODESIGN_ID"
+        return
+    fi
+    local ids id
+    ids="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    id="$(printf '%s\n' "$ids" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+    if [[ -n "$id" ]]; then
+        printf '%s' "$id"
+        return
+    fi
+    id="$(printf '%s\n' "$ids" | awk -F'"' '/Apple Development:/ { print $2; exit }')"
+    if [[ -n "$id" ]]; then
+        printf '%s' "$id"
+        return
+    fi
+    printf '%s' "-"
+}
+
+sign_macho() {
+    local target="$1"
+    if [[ "$SIGN_ID" == "Developer ID Application:"* ]]; then
+        codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$target" >/dev/null
+    else
+        codesign --force --sign "$SIGN_ID" "$target" >/dev/null
+    fi
+}
+
+SIGN_ID="$(detect_codesign_identity)"
+echo "Signing identity: $SIGN_ID"
+
 echo "1/5 Building pure-Blood BitTorrent + Cast engine..."
 if [[ "${SKIP_BLOOD_BUILD:-0}" != "1" ]]; then
     BLOOD_CPU=native blood build torr.main --opt 3 --lto thin -o "$ROOT/bloodtorrent"
@@ -16,7 +48,7 @@ fi
 mkdir -p "$HOME/.local/bin"
 rm -f "$HOME/.local/bin/bloodtorrent" "$HOME/.local/bin/bt" "$HOME/.local/bin/torr"
 install -m 755 "$ROOT/bloodtorrent" "$HOME/.local/bin/bloodtorrent"
-codesign --force --sign - "$HOME/.local/bin/bloodtorrent" >/dev/null 2>&1 || true
+sign_macho "$HOME/.local/bin/bloodtorrent" || true
 ln -sf "$HOME/.local/bin/bloodtorrent" "$HOME/.local/bin/bt"
 ln -sf "$HOME/.local/bin/bloodtorrent" "$HOME/.local/bin/torr"
 
@@ -24,7 +56,7 @@ echo "2/5 Building pure-Blood Metal GPU desktop app (zero Swift, zero WebView)..
 (cd "$ROOT/app" && BLOOD_CPU=native blood build torr_app.main --opt 3 --lto thin -o "$ROOT/bloodtorrent-gui")
 rm -f "$HOME/.local/bin/bloodtorrent-gui"
 install -m 755 "$ROOT/bloodtorrent-gui" "$HOME/.local/bin/bloodtorrent-gui"
-codesign --force --sign - "$HOME/.local/bin/bloodtorrent-gui" >/dev/null 2>&1 || true
+sign_macho "$HOME/.local/bin/bloodtorrent-gui" || true
 
 echo "3/5 Building Ruby Drop AppIcon.icns from macos/AppIcon.png..."
 ICONSET="$STAGE/AppIcon.iconset"
@@ -50,8 +82,10 @@ cp "$STAGE/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 install -m 755 "$ROOT/bloodtorrent-gui" "$APP_BUNDLE/Contents/MacOS/BloodTorrent"
 install -m 755 "$ROOT/bloodtorrent" "$APP_BUNDLE/Contents/MacOS/bloodtorrent-cli"
 
-echo "5/5 Signing and installing $APP_DEST..."
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null
+echo "5/5 Signing inside-out and installing $APP_DEST..."
+sign_macho "$APP_BUNDLE/Contents/MacOS/bloodtorrent-cli"
+sign_macho "$APP_BUNDLE/Contents/MacOS/BloodTorrent"
+sign_macho "$APP_BUNDLE"
 rm -rf "$APP_DEST"
 ditto "$APP_BUNDLE" "$APP_DEST"
 

@@ -141,3 +141,32 @@ void wake_pipe_drain(int32_t rfd) {
 void wake_pipe_close(int32_t fd) {
     if (fd >= 0) close(fd);
 }
+
+// Open macOS System Settings > Privacy & Security > Local Network (main thread, matches Blood Hex pattern).
+uint64_t open_local_network_settings(void) {
+#ifdef __APPLE__
+    typedef id (*MsgId)(id, SEL);
+    typedef id (*MsgIdCStr)(id, SEL, const char *);
+    typedef id (*MsgIdId)(id, SEL, id);
+    typedef bool (*MsgBoolId)(id, SEL, id);
+
+    id cls_str = (id)objc_getClass("NSString");
+    id cls_url = (id)objc_getClass("NSURL");
+    id cls_ws = (id)objc_getClass("NSWorkspace");
+    if (!cls_str || !cls_url || !cls_ws) return 0;
+
+    id str_url = ((MsgIdCStr)objc_msgSend)(
+        cls_str,
+        sel_registerName("stringWithUTF8String:"),
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+    );
+    if (!str_url) return 0;
+    id url = ((MsgIdId)objc_msgSend)(cls_url, sel_registerName("URLWithString:"), str_url);
+    if (!url) return 0;
+    id ws = ((MsgId)objc_msgSend)(cls_ws, sel_registerName("sharedWorkspace"));
+    if (!ws) return 0;
+    return ((MsgBoolId)objc_msgSend)(ws, sel_registerName("openURL:"), url) ? 1u : 0u;
+#else
+    return 0;
+#endif
+}

@@ -22,6 +22,11 @@
 #include <Security/Security.h>
 #include <dns_sd.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <objc/objc.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
+#endif
 
 #define MAX_CAST_CONNS 16
 
@@ -35,6 +40,21 @@ static dispatch_queue_t cast_queue(void) {
         g_cast_queue = dispatch_queue_create("ly.il.torr.cast.tls", DISPATCH_QUEUE_CONCURRENT);
     });
     return g_cast_queue;
+}
+
+typedef struct {
+    dispatch_semaphore_t sem;
+    int32_t refs;
+    int32_t signaled;
+    int32_t ready_state; // 1 = ready, -1 = failed
+    int32_t handler_released;
+} CastConnectState;
+
+static void cast_conn_state_release(CastConnectState *st) {
+    if (__sync_sub_and_fetch(&st->refs, 1) == 0) {
+        dispatch_release(st->sem);
+        free(st);
+    }
 }
 
 int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t port, int32_t timeout_ms) {
@@ -78,36 +98,56 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
     nw_release(params);
     if (!conn) return -1;
 
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block int32_t ready_state = 0; // 1 = ready, -1 = failed
-    __block int32_t signaled = 0;
+    CastConnectState *st = (CastConnectState *)calloc(1, sizeof(*st));
+    if (!st) {
+        nw_release(conn);
+        return -1;
+    }
+    st->sem = dispatch_semaphore_create(0);
+    st->refs = 2; // caller + state handler (released on nw_connection_state_cancelled)
 
     nw_connection_set_queue(conn, q);
     nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
         (void)error;
         if (state == nw_connection_state_ready) {
-            if (__sync_bool_compare_and_swap(&signaled, 0, 1)) {
-                ready_state = 1;
-                dispatch_semaphore_signal(sem);
+            if (__sync_bool_compare_and_swap(&st->signaled, 0, 1)) {
+                __sync_lock_test_and_set(&st->ready_state, 1);
+                dispatch_semaphore_signal(st->sem);
             }
         } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
-            if (__sync_bool_compare_and_swap(&signaled, 0, 1)) {
-                ready_state = -1;
-                dispatch_semaphore_signal(sem);
+            if (__sync_bool_compare_and_swap(&st->signaled, 0, 1)) {
+                __sync_lock_test_and_set(&st->ready_state, -1);
+                dispatch_semaphore_signal(st->sem);
+            }
+            if (state == nw_connection_state_cancelled &&
+                __sync_bool_compare_and_swap(&st->handler_released, 0, 1)) {
+                cast_conn_state_release(st);
             }
         }
     });
     nw_connection_start(conn);
 
     dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
-    long timed_out = dispatch_semaphore_wait(sem, dl);
-    nw_connection_set_state_changed_handler(conn, NULL);
-    dispatch_release(sem);
+    long timed_out = dispatch_semaphore_wait(st->sem, dl);
+    int32_t rs = __sync_fetch_and_add(&st->ready_state, 0);
+    int32_t local_net_denied = 0;
 
-    if (timed_out != 0 || ready_state != 1) {
+    if (timed_out != 0 || rs != 1) {
+        nw_path_t path = nw_connection_copy_current_path(conn);
+        if (path) {
+            if (nw_path_get_status(path) == nw_path_status_unsatisfied &&
+                nw_path_get_unsatisfied_reason(path) == nw_path_unsatisfied_reason_local_network_denied) {
+                local_net_denied = 1;
+            }
+            nw_release(path);
+        }
+    }
+    cast_conn_state_release(st);
+
+    if (timed_out != 0 || rs != 1) {
         nw_connection_cancel(conn);
         nw_release(conn);
-        return -1;
+        return local_net_denied ? -2 : -1;
     }
 
     int32_t handle = -1;
@@ -126,6 +166,86 @@ int32_t cast_tls_connect(const uint8_t *host_bytes, uint64_t host_len, uint16_t 
         nw_release(conn);
     }
     return handle;
+}
+
+// Check macOS Local Network privacy without sending any packet on the wire (connectionless UDP path eval).
+// Returns: 1 = allowed, 0 = denied by macOS Local Network privacy, -1 = unknown/offline.
+int32_t cast_local_network_check(const uint8_t *host_bytes, uint64_t host_len, uint16_t port, int32_t timeout_ms) {
+    if (!host_bytes || host_len == 0 || host_len >= 255) return -1;
+    char host[256];
+    memcpy(host, host_bytes, (size_t)host_len);
+    host[host_len] = '\0';
+    if (port == 0) port = 8009;
+    if (timeout_ms <= 0) timeout_ms = 600;
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+
+    nw_endpoint_t endpoint = nw_endpoint_create_host(host, port_str);
+    if (!endpoint) return -1;
+
+    nw_parameters_t params = nw_parameters_create_secure_udp(
+        NW_PARAMETERS_DISABLE_PROTOCOL,
+        NW_PARAMETERS_DEFAULT_CONFIGURATION
+    );
+    if (!params) {
+        nw_release(endpoint);
+        return -1;
+    }
+
+    nw_connection_t conn = nw_connection_create(endpoint, params);
+    nw_release(endpoint);
+    nw_release(params);
+    if (!conn) return -1;
+
+    CastConnectState *st = (CastConnectState *)calloc(1, sizeof(*st));
+    if (!st) {
+        nw_release(conn);
+        return -1;
+    }
+    st->sem = dispatch_semaphore_create(0);
+    st->refs = 2;
+
+    nw_connection_set_queue(conn, cast_queue());
+    nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
+        (void)error;
+        if (state == nw_connection_state_ready) {
+            if (__sync_bool_compare_and_swap(&st->signaled, 0, 1)) {
+                __sync_lock_test_and_set(&st->ready_state, 1);
+                dispatch_semaphore_signal(st->sem);
+            }
+        } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
+            if (__sync_bool_compare_and_swap(&st->signaled, 0, 1)) {
+                __sync_lock_test_and_set(&st->ready_state, -1);
+                dispatch_semaphore_signal(st->sem);
+            }
+            if (state == nw_connection_state_cancelled &&
+                __sync_bool_compare_and_swap(&st->handler_released, 0, 1)) {
+                cast_conn_state_release(st);
+            }
+        }
+    });
+    nw_connection_start(conn);
+
+    dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
+    long timed_out = dispatch_semaphore_wait(st->sem, dl);
+    int32_t rs = __sync_fetch_and_add(&st->ready_state, 0);
+    int32_t result = (rs == 1) ? 1 : -1;
+
+    if (timed_out != 0 || rs != 1) {
+        nw_path_t path = nw_connection_copy_current_path(conn);
+        if (path) {
+            if (nw_path_get_status(path) == nw_path_status_unsatisfied &&
+                nw_path_get_unsatisfied_reason(path) == nw_path_unsatisfied_reason_local_network_denied) {
+                result = 0;
+            }
+            nw_release(path);
+        }
+    }
+    cast_conn_state_release(st);
+    nw_connection_cancel(conn);
+    nw_release(conn);
+    return result;
 }
 
 static nw_connection_t cast_get_conn(int32_t handle) {
@@ -539,12 +659,25 @@ int32_t cast_discover_json(uint8_t *out_buf, uint64_t out_cap, int32_t timeout_m
     return (int32_t)pos;
 }
 
-// Terminate a background ffmpeg process group cleanly and reap if direct child.
+// Terminate a background ffmpeg process group cleanly and wait briefly before force-killing so
+// no trailing HLS segment gets written after remove_tree runs.
 void cast_kill_pgroup(int32_t pid) {
     if (pid <= 1) return;
     kill(-pid, SIGTERM);
     kill(pid, SIGTERM);
-    (void)waitpid(pid, NULL, WNOHANG);
+    for (int i = 0; i < 15; i++) {
+        pid_t w = waitpid(pid, NULL, WNOHANG);
+        if (w == pid) return;
+        if (kill(pid, 0) != 0) return;
+        usleep(10000);
+    }
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    for (int i = 0; i < 5; i++) {
+        pid_t w = waitpid(pid, NULL, WNOHANG);
+        if (w == pid || kill(pid, 0) != 0) return;
+        usleep(10000);
+    }
 }
 
 // Return 1 if `pid` is still running, 0 if exited/gone (reaping zombie if direct child).
@@ -554,4 +687,42 @@ int32_t cast_pid_alive(int32_t pid) {
     pid_t w = waitpid(pid, &st, WNOHANG);
     if (w == pid) return 0;
     return (kill(pid, 0) == 0) ? 1 : 0;
+}
+
+// Move a file or folder safely to macOS Trash via NSFileManager (returns 1 on success, 0 on failure).
+int32_t cast_trash_path(const uint8_t *path_bytes, uint64_t path_len) {
+#ifdef __APPLE__
+    if (!path_bytes || path_len == 0 || path_len >= 4095 || memchr(path_bytes, 0, (size_t)path_len)) return 0;
+    char path[4096];
+    memcpy(path, path_bytes, (size_t)path_len);
+    path[path_len] = '\0';
+
+    typedef id (*MsgId)(id, SEL);
+    typedef id (*MsgIdCStr)(id, SEL, const char *);
+    typedef id (*MsgIdId)(id, SEL, id);
+    typedef bool (*MsgTrash)(id, SEL, id, id *, id *);
+
+    id cls_str = (id)objc_getClass("NSString");
+    id cls_url = (id)objc_getClass("NSURL");
+    id cls_fm = (id)objc_getClass("NSFileManager");
+    if (!cls_str || !cls_url || !cls_fm) return 0;
+
+    id pool_cls = (id)objc_getClass("NSAutoreleasePool");
+    id pool = pool_cls ? ((MsgId)objc_msgSend)(((MsgId)objc_msgSend)(pool_cls, sel_registerName("alloc")), sel_registerName("init")) : NULL;
+
+    int32_t ok = 0;
+    id ns_path = ((MsgIdCStr)objc_msgSend)(cls_str, sel_registerName("stringWithUTF8String:"), path);
+    id url = ns_path ? ((MsgIdId)objc_msgSend)(cls_url, sel_registerName("fileURLWithPath:"), ns_path) : NULL;
+    id fm = ((MsgId)objc_msgSend)(cls_fm, sel_registerName("defaultManager"));
+    if (url && fm) {
+        id err = NULL;
+        ok = ((MsgTrash)objc_msgSend)(fm, sel_registerName("trashItemAtURL:resultingItemURL:error:"), url, NULL, &err) ? 1 : 0;
+    }
+    if (pool) ((MsgId)objc_msgSend)(pool, sel_registerName("drain"));
+    return ok;
+#else
+    (void)path_bytes;
+    (void)path_len;
+    return 0;
+#endif
 }

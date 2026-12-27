@@ -2784,7 +2784,9 @@ priv fn handle_cmd(
                     .None => "",
                 }
                 if delete_files && !folder.is_empty() {
-                    let _ = try { std.sys.Fs.remove_tree(folder)?; true } catch { _ => false }
+                    if !torr.sys.trash_path(folder) {
+                        let _ = try { std.sys.Fs.remove_tree(folder)?; true } catch { _ => false }
+                    }
                 }
                 r.torrents[tidx].alive = false
                 r.torrents[tidx].disk = .None

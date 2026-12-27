@@ -403,6 +403,27 @@ priv fn parse_media_status(payload: str) -> Option<MediaStatusInfo> {
     })
 }
 
+priv fn cast_error_detail(code: i64) -> str {
+    if code == 100i64 { "100: media aborted" }
+    else if code == 101i64 { "101: decode error" }
+    else if code == 102i64 { "102: network fetch error" }
+    else if code == 104i64 { "104: media format not supported" }
+    else if code == 110i64 { "110: HLS manifest load failed" }
+    else if code == 301i64 { "301: HLS segment download failed" }
+    else if code == 302i64 { "302: HLS segment parse error" }
+    else if code == 900i64 { "900: load failed" }
+    else { "$code" }
+}
+
+priv fn cast_stop_session_quiet(h: i32, session_id: str) needs { torr.sys.OsExt } {
+    if session_id.is_empty() { return }
+    let sp = std.bytes.Bytes.with_capacity(96u64)
+    sp.push_str("{\"type\":\"STOP\",\"requestId\":98,\"sessionId\":")
+    torr.sys.push_json_str(mut sp, session_id)
+    sp.push_byte('}')
+    let _ = cast_send(h, "receiver-0", NS_RECV, std.bytes.Bytes.into_str_lossy(move sp))
+}
+
 /// Launch Default Media Receiver (`CC1AD845`) and load media (HLS or direct MP4) + WebVTT subtitles over native TLS.
 pub fn cast_load_media(
     ip: str,
@@ -417,6 +438,9 @@ pub fn cast_load_media(
     active_sub: Option<u32>,
 ) -> Result<(ReceiverInfo, MediaStatusInfo), str> needs { torr.sys.OsExt } {
     let h = torr.sys.cast_tls_open(ip, port, 5000i32)
+    if h == -2i32 {
+        return .Err("Local Network blocked by macOS. Allow BloodTorrent in System Settings > Privacy & Security > Local Network.")
+    }
     if h <= 0i32 { return .Err("could not connect to Chromecast at $ip:$port") }
     defer torr.sys.OsExt.cast_tls_close(h)
 
@@ -541,15 +565,30 @@ pub fn cast_load_media(
         let raw_p: [u8] = msg.payload
         let mtype = json_field_str(raw_p, "type") ?? ""
         if mtype == "LOAD_FAILED" {
-            let reason = json_field_str(raw_p, "detailedErrorCode") ?? ""
-            return .Err(if reason.is_empty() { "Chromecast could not load stream (LOAD_FAILED)" } else { "Chromecast load failed ($reason)" })
+            cast_stop_session_quiet(h, ri.session_id)
+            let code_s = match json_field_i64(raw_p, "detailedErrorCode") {
+                .Some(c) => cast_error_detail(c),
+                .None => json_field_str(raw_p, "detailedErrorCode") ?? "",
+            }
+            let rsn = json_field_str(raw_p, "reason") ?? ""
+            let detail = if !code_s.is_empty() && !rsn.is_empty() {
+                "$rsn, $code_s"
+            } else if !code_s.is_empty() {
+                code_s
+            } else {
+                rsn
+            }
+            return .Err(if detail.is_empty() { "Chromecast could not load stream (LOAD_FAILED)" } else { "Chromecast load failed ($detail)" })
         }
         if mtype == "INVALID_REQUEST" {
-            return .Err("Chromecast rejected media request")
+            cast_stop_session_quiet(h, ri.session_id)
+            let rsn = json_field_str(raw_p, "reason") ?? ""
+            return .Err(if rsn.is_empty() { "Chromecast rejected media request" } else { "Chromecast rejected media request ($rsn)" })
         }
         if parse_media_status(msg.payload) is .Some(ms) {
             if ms.player_state == "IDLE" {
                 if ms.idle_reason == "ERROR" {
+                    cast_stop_session_quiet(h, ri.session_id)
                     return .Err("Chromecast playback error (check codec or LAN reachability)")
                 }
                 if ms.idle_reason == "CANCELLED" || ms.idle_reason == "INTERRUPTED" {
@@ -570,6 +609,7 @@ pub fn cast_load_media(
                 return .Ok((move ri, move ms))
             }
             if ms.idle_reason == "ERROR" {
+                cast_stop_session_quiet(h, ri.session_id)
                 return .Err("Chromecast playback error")
             }
         }
@@ -577,12 +617,16 @@ pub fn cast_load_media(
     match move mstat_opt {
         .Some(ms) => {
             if ms.player_state == "IDLE" {
+                cast_stop_session_quiet(h, ri.session_id)
                 .Err("Chromecast stayed idle and could not fetch the stream")
             } else {
                 .Ok((move ri, move ms))
             }
         },
-        .None => .Err("timed out waiting for Chromecast playback to start"),
+        .None => {
+            cast_stop_session_quiet(h, ri.session_id)
+            .Err("timed out waiting for Chromecast playback to start")
+        },
     }
 }
 
@@ -1805,19 +1849,44 @@ pub fn run_cast_http_server(
                             true
                         } catch { _ => false }
                         if ok {
-                            cast_raw = cfd_raw
-                            std.sync.Shared.with_mutex(cast_state, { mut s => s.cast_port = cport })
+                            let still_wanted = std.sync.Shared.with_mutex(cast_state, { mut s =>
+                                if (want_cast_srv.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                                    s.cast_port = cport
+                                    true
+                                } else {
+                                    s.cast_port = 0u16
+                                    false
+                                }
+                            })
+                            if still_wanted {
+                                cast_raw = cfd_raw
+                            } else {
+                                std.sys.Poll.deregister(mut apoll, cfd_raw) ?? ()
+                                let f = std.os.from_raw(cfd_raw)
+                                std.sys.Net.close_quiet(move f)
+                            }
                         } else {
                             let f = std.os.from_raw(cfd_raw)
                             std.sys.Net.close_quiet(move f)
                         }
                     }
                 } else if !want && cast_raw >= 0i32 {
-                    std.sys.Poll.deregister(mut apoll, cast_raw) ?? ()
-                    let f = std.os.from_raw(cast_raw)
-                    std.sys.Net.close_quiet(move f)
-                    cast_raw = -1i32
-                    std.sync.Shared.with_mutex(cast_state, { mut s => s.cast_port = 0u16 })
+                    // Atomically verify want_cast_srv is still false and zero cast_port under the mutex
+                    // BEFORE closing the listener so a concurrent exec_cast_play can never observe a closing port.
+                    let should_close = std.sync.Shared.with_mutex(cast_state, { mut s =>
+                        if !(want_cast_srv.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                            s.cast_port = 0u16
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    if should_close {
+                        std.sys.Poll.deregister(mut apoll, cast_raw) ?? ()
+                        let f = std.os.from_raw(cast_raw)
+                        std.sys.Net.close_quiet(move f)
+                        cast_raw = -1i32
+                    }
                 }
 
                 if cast_raw < 0i32 {

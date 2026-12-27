@@ -37,6 +37,7 @@ pub shareable extern service OsExt {
     fn cast_tls_send(handle: i32, buf: [u8], timeout_ms: i32) -> i32 = "cast_tls_send"
     fn cast_tls_recv_exact(handle: i32, mut buf: [u8], timeout_ms: i32) -> i32 = "cast_tls_recv_exact"
     fn cast_tls_close(handle: i32) = "cast_tls_close"
+    fn cast_local_network_check(host: [u8], port: u16, timeout_ms: i32) -> i32 = "cast_local_network_check"
     fn cast_local_ipv4_for(peer_ip: [u8], mut out_buf: [u8]) -> i32 = "cast_local_ipv4_for"
     fn cast_disk_free_bytes(path: [u8]) -> u64 = "cast_disk_free_bytes"
     fn cast_discover_json(mut out_buf: [u8], timeout_ms: i32) -> i32 = "cast_discover_json"
@@ -45,6 +46,7 @@ pub shareable extern service OsExt {
     fn unix_connect(path: [u8]) -> i32 = "unix_connect"
     fn cast_kill_pgroup(pid: i32) = "cast_kill_pgroup"
     fn cast_pid_alive(pid: i32) -> i32 = "cast_pid_alive"
+    fn cast_trash_path(path: [u8]) -> i32 = "cast_trash_path"
 }
 
 /// Default owner-only Unix domain socket path (`~/.local/state/torr/torr.sock`, zero open TCP ports!).
@@ -93,6 +95,18 @@ pub fn local_ipv4_for(peer_ip: str) -> Option<str> needs { OsExt } {
 pub fn cast_tls_open(host: str, port: u16, timeout_ms: i32) -> i32 needs { OsExt } {
     let raw: [u8] = host
     OsExt.cast_tls_connect(raw, port, timeout_ms)
+}
+
+/// Check macOS Local Network privacy without sending packets: 1=allowed, 0=denied, -1=unknown.
+pub fn local_network_perm(peer_ip: str, port: u16) -> i32 needs { OsExt } {
+    let raw: [u8] = peer_ip
+    OsExt.cast_local_network_check(raw, port, 600i32)
+}
+
+/// Move a file or folder safely to macOS Trash via NSFileManager (returns true on success).
+pub fn trash_path(path: str) -> bool needs { OsExt } {
+    let raw: [u8] = path
+    OsExt.cast_trash_path(raw) == 1i32
 }
 
 /// Process CPU time (user + system) in seconds.

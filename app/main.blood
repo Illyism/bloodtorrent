@@ -79,6 +79,19 @@ pub struct CastSnap {
     pub active_sub: u64
 }
 
+pub struct CmdKEntry {
+    pub icon: str
+    pub title: str
+    pub subtitle: str
+    pub kind: str       // "transfer" | "library" | "tv" | "mac" | "action"
+    pub arg1: str
+    pub arg2: str
+    pub arg3: str
+    pub port: u64
+    pub busy: bool
+    pub score: u64
+}
+
 pub enum WorkerJob {
     Startup
     ScanTvs { notify: bool }
@@ -91,6 +104,8 @@ pub enum WorkerJob {
     CastControl { action: str, val: f64 }
     CastSubtitle { track_id: u64 }
     OpenPath { path: str }
+    CheckPermissions { ip: str }
+    StopDaemonForRelaunch
     Shutdown
 }
 
@@ -99,12 +114,26 @@ pub enum WorkerEvent {
     CastSync { snap: CastSnap, from_action: bool }
     LibrarySync { download_dir: str, items: Vec<LibraryItem> }
     TvsSync { devices: Vec<CastDeviceItem>, notify: bool }
+    PermissionsSync { local_net_denied: bool }
+    ReadyToRelaunch
     ActionDone { msg: str, is_err: bool }
 }
 
 pub struct AppState {
     pub sock_path: str
     pub daemon_online: bool
+    pub local_net_denied: bool
+    pub perm_opened_settings: bool
+    pub perm_denied_polls: u64
+    pub drop_hovering: bool
+    pub reduce_motion: bool
+    pub login_status: u64        // 0=off, 1=enabled, 2=requires_approval, 3=unavailable
+    pub status_handle: u64
+    pub last_menu_sig: str
+    pub want_quit: bool
+    pub cmdk_open: bool
+    pub cmdk_field: ui.TextField
+    pub cmdk_selected: u64
     pub download_dir: str
     pub active_tab: u8           // 0=Watch, 1=Library
     pub input_field: ui.TextField
@@ -156,7 +185,7 @@ pub enum Msg {
     OpenFilePicker
     WatchInput
     WatchTransfer { hash: str, content_kind: str }
-    OpenTransferFolder { path: str }
+    RevealPath { path: str, select_file: bool }
     TogglePause { hash: str, paused: bool }
     AskRemove { hash: str }
     ConfirmRemove { hash: str, delete_files: bool }
@@ -168,6 +197,15 @@ pub enum Msg {
     CastTogglePlayPause
     CastSeekDelta { delta: f64 }
     CastSubtitleToggle
+    OpenLocalNetSettings
+    RelaunchApp
+    ToggleLoginItem
+    ToggleCmdK
+    CloseCmdK
+    CmdKFieldEdit { change: ui.FieldChange }
+    CmdKMove { delta: i64 }
+    CmdKRunSelected
+    CmdKRunIdx { idx: u64 }
     DismissAll
     DismissToast
 }
@@ -359,6 +397,19 @@ priv fn fetch_tvs(sock_path: str) -> Vec<CastDeviceItem> needs { std.sys.Net, st
     devs
 }
 
+priv fn fetch_local_net_denied(sock_path: str, ip: str) -> Option<bool> needs { std.sys.Net, std.os.Libc, torr_app.ipc.IpcBridge } {
+    let path = if ip.is_empty() { "/api/v1/cast/permissions" } else { "/api/v1/cast/permissions?ip=$ip" }
+    if torr_app.ipc.call(sock_path, "GET", path, .None) is .Some((code, body)) {
+        if code == 200u16 {
+            let raw: [u8] = body
+            let status = try { std.json.Cursor.new(raw).field("local_network")?.as_str()? } catch { _ => "" }
+            if status == "denied" { return .Some(true) }
+            if status == "allowed" { return .Some(false) }
+        }
+    }
+    .None
+}
+
 priv fn is_castable_kind(kind: str) -> bool {
     kind == "video" || kind == "audio"
 }
@@ -455,10 +506,15 @@ priv fn exec_play_target(
                 } else {
                     "Started on $target_name"
                 }
+                emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: false })
                 emit_event(events, wake_w, WorkerEvent.CastSync { snap: move snap, from_action: true })
                 emit_event(events, wake_w, WorkerEvent.ActionDone { msg: move lbl, is_err: false })
             } else {
-                emit_event(events, wake_w, WorkerEvent.ActionDone { msg: torr_app.ipc.parse_error_msg(body, "Could not cast to $target_name"), is_err: true })
+                let err_msg = torr_app.ipc.parse_error_msg(body, "Could not cast to $target_name")
+                if err_msg.contains("Local Network blocked") {
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: true })
+                }
+                emit_event(events, wake_w, WorkerEvent.ActionDone { msg: move err_msg, is_err: true })
             }
         },
         .None => emit_event(events, wake_w, WorkerEvent.ActionDone { msg: "Could not connect to $target_name", is_err: true }),
@@ -472,7 +528,7 @@ priv fn run_action_worker(
     rx: std.sync.Receiver<WorkerJob>,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
     wake_w: i32,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.os.Libc, torr_app.ipc.IpcBridge } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc, torr_app.ipc.IpcBridge } {
     loop {
         let job = try { rx.recv()? } catch { _ => break }
         match move job {
@@ -492,11 +548,19 @@ priv fn run_action_worker(
                     emit_event(events, wake_w, WorkerEvent.CastSync { snap: move cs, from_action: false })
                 }
                 let devs = fetch_tvs(sock_path)
+                let probe_ip = if devs.is_empty() { "" } else { devs[0].ip.clone() }
                 emit_event(events, wake_w, WorkerEvent.TvsSync { devices: move devs, notify: false })
+                if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+                }
             },
             .ScanTvs { notify } => {
                 let devs = fetch_tvs(sock_path)
+                let probe_ip = if devs.is_empty() { "" } else { devs[0].ip.clone() }
                 emit_event(events, wake_w, WorkerEvent.TvsSync { devices: move devs, notify })
+                if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+                }
             },
             .SyncLibrary => {
                 let (dd, lib, _) = fetch_library(sock_path)
@@ -571,7 +635,7 @@ priv fn run_action_worker(
                 emit_event(events, wake_w, WorkerEvent.FastSync { online: on, dl_bps: dl, transfers: move tr })
                 let (dd, lib, _) = fetch_library(sock_path)
                 emit_event(events, wake_w, WorkerEvent.LibrarySync { download_dir: move dd, items: move lib })
-                emit_event(events, wake_w, WorkerEvent.ActionDone { msg: if delete_files { "Deleted files" } else { "Removed from downloads" }, is_err: false })
+                emit_event(events, wake_w, WorkerEvent.ActionDone { msg: if delete_files { "Moved files to Trash" } else { "Removed from downloads" }, is_err: false })
             },
             .CastControl { action, val } => {
                 let p = std.bytes.Bytes.with_capacity(128u64)
@@ -608,6 +672,16 @@ priv fn run_action_worker(
             .OpenPath { path } => {
                 torr_app.ipc.open_path(path)
             },
+            .CheckPermissions { ip } => {
+                if fetch_local_net_denied(sock_path, ip) is .Some(denied) {
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+                }
+            },
+            .StopDaemonForRelaunch => {
+                let _ = torr_app.ipc.call(sock_path, "POST", "/api/v1/shutdown", .None)
+                std.time.sleep(std.time.millis(150i64))
+                emit_event(events, wake_w, WorkerEvent.ReadyToRelaunch)
+            },
         }
     }
 }
@@ -617,6 +691,7 @@ priv fn run_live_poller(
     sock_path: str,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    perm_denied: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_w: i32,
 ) needs { std.sys.Net, std.sys.Clock, std.os.Libc, torr_app.ipc.IpcBridge } {
     std.time.sleep(std.time.millis(550i64))
@@ -625,6 +700,8 @@ priv fn run_live_poller(
     let last_fast_sig = ""
     let last_cast_sig = ""
     let last_lib_sig = ""
+    let perm_emitted = false
+    let last_perm_checked_ns: u64 = 0u64
     loop {
         if (stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) { break }
         cycle += 1u64
@@ -634,6 +711,23 @@ priv fn run_live_poller(
         if fast_sig != last_fast_sig {
             last_fast_sig = move fast_sig
             emit_event(events, wake_w, WorkerEvent.FastSync { online, dl_bps, transfers: move transfers })
+        }
+
+        // Poll Local Network permission like Blood Hex: 1.5s while denied, 15s while allowed.
+        if online {
+            let pnow = std.perf.now_ns()
+            let cur_denied = perm_denied.with { a => a.load(std.sync.Ordering.Acquire) }
+            let pgap: u64 = if cur_denied { 1_500_000_000u64 } else { 15_000_000_000u64 }
+            if last_perm_checked_ns == 0u64 || pnow >= last_perm_checked_ns + pgap {
+                last_perm_checked_ns = pnow
+                if fetch_local_net_denied(sock_path, "") is .Some(denied) {
+                    let prev = perm_denied.with { a => a.swap(denied, std.sync.Ordering.AcqRel) }
+                    if denied || denied != prev || !perm_emitted {
+                        perm_emitted = true
+                        emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: denied })
+                    }
+                }
+            }
         }
 
         // Poll Cast status every 2 cycles while active (~1.6s) or every 4 cycles when idle (~7s)
@@ -682,7 +776,8 @@ priv fn dispatch_job(tx: std.sync.Sink<WorkerJob>, move job: WorkerJob) {
 priv fn apply_worker_events(
     mut st: AppState,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
-) {
+    perm_denied: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { torr_app.ipc.MacUiBridge } {
     let batch: Vec<WorkerEvent> = std.sync.Shared.with_mutex(events, { mut q =>
         let out: Vec<WorkerEvent> = []
         for i in 0u64..q.len() { out.push(q[i].clone()) }
@@ -752,6 +847,26 @@ priv fn apply_worker_events(
                 }
                 st.devices = move devices
             },
+            .PermissionsSync { local_net_denied } => {
+                st.local_net_denied = local_net_denied
+                perm_denied.with { a => a.store(local_net_denied, std.sync.Ordering.Release) }
+                if local_net_denied {
+                    if st.perm_opened_settings {
+                        st.perm_denied_polls += 1u64
+                    }
+                } else {
+                    st.perm_opened_settings = false
+                    st.perm_denied_polls = 0u64
+                }
+            },
+            .ReadyToRelaunch => {
+                if torr_app.ipc.relaunch_bundle() {
+                    st.want_quit = true
+                } else {
+                    st.busy_action = ""
+                    set_toast(mut st, "Quit and reopen BloodTorrent.app to apply changes", false)
+                }
+            },
             .ActionDone { msg, is_err } => {
                 st.busy_action = ""
                 if !msg.is_empty() {
@@ -777,7 +892,7 @@ priv fn start_playback_request(
         return
     }
     st.busy_action = if want_cast {
-        "Connecting to ${st.target_name}..."
+        "Connecting..."
     } else if content_kind == "book" || content_kind == "comic" {
         "Opening..."
     } else if content_kind == "files" {
@@ -821,7 +936,7 @@ priv fn launch_source_async(mut st: AppState, tx: std.sync.Sink<WorkerJob>, raw_
     st.input_field.set("")
     st.active_tab = 0u8
     st.show_output_menu = false
-    st.busy_action = if is_tv { "Adding for ${st.target_name}..." } else { "Adding torrent..." }
+    st.busy_action = if is_tv { "Adding..." } else { "Adding torrent..." }
     dispatch_job(tx, WorkerJob.LaunchSource {
         source: move src,
         target_ip: st.target_ip.clone(),
@@ -830,19 +945,456 @@ priv fn launch_source_async(mut st: AppState, tx: std.sync.Sink<WorkerJob>, raw_
     })
 }
 
+// ============================================================================
+// Pure-Blood Cmd+K Palette Scoring & Menu Bar TSV Spec (Blood Hex pattern)
+// ============================================================================
+
+priv fn score_cmdk_match(query_low: str, title: str, subtitle: str, keywords: str) -> u64 {
+    if query_low.is_empty() { return 10u64 }
+    let tl = torr_app.ipc.ascii_lower(title)
+    if tl == query_low { return 1000u64 }
+    if tl.starts_with(query_low) { return 700u64 }
+    if tl.contains(query_low) { return 400u64 }
+    let sl = torr_app.ipc.ascii_lower(subtitle)
+    if sl.contains(query_low) { return 250u64 }
+    let kl = torr_app.ipc.ascii_lower(keywords)
+    if kl.contains(query_low) { return 150u64 }
+    0u64
+}
+
+priv fn build_cmdk_entries(st: AppState) -> Vec<CmdKEntry> {
+    let ql = torr_app.ipc.ascii_lower(st.cmdk_field.value.trim())
+    let raw: Vec<CmdKEntry> = []
+    let is_tv = !st.target_ip.is_empty()
+
+    // Active Cast controls first when casting
+    if st.cast_active {
+        let paused = st.cast_state == "PAUSED"
+        let s1 = score_cmdk_match(ql, if paused { "Resume Casting" } else { "Pause Casting" }, "${st.cast_device} · ${st.cast_title}", "cast tv play pause media")
+        if s1 > 0u64 {
+            raw.push(CmdKEntry {
+                icon: if paused { "play.fill" } else { "pause.fill" },
+                title: if paused { "Resume Casting" } else { "Pause Casting" },
+                subtitle: "${st.cast_device} · ${st.cast_title}",
+                kind: "action", arg1: "cast_toggle", arg2: "", arg3: "", port: 0u64, busy: false, score: s1 + 80u64,
+            })
+        }
+        let s2 = score_cmdk_match(ql, "Stop Casting", "Disconnect from ${st.cast_device}", "cast tv stop disconnect")
+        if s2 > 0u64 {
+            raw.push(CmdKEntry {
+                icon: "stop.fill", title: "Stop Casting", subtitle: "Disconnect from ${st.cast_device}",
+                kind: "action", arg1: "cast_stop", arg2: "", arg3: "", port: 0u64, busy: false, score: s2 + 75u64,
+            })
+        }
+    }
+
+    // Permission recovery actions when Local Network is blocked
+    if st.local_net_denied {
+        let sp = score_cmdk_match(ql, "Open Local Network Settings", "System Settings > Privacy & Security > Local Network", "permission privacy tv chromecast blocked")
+        if sp > 0u64 {
+            raw.push(CmdKEntry {
+                icon: "exclamationmark.triangle.fill", title: "Open Local Network Settings",
+                subtitle: "Allow BloodTorrent to connect to your TV",
+                kind: "action", arg1: "open_perm", arg2: "", arg3: "", port: 0u64, busy: false, score: sp + 90u64,
+            })
+        }
+        let sr = score_cmdk_match(ql, "Relaunch BloodTorrent", "Restart app and daemon to apply permissions", "restart reboot permission")
+        if sr > 0u64 {
+            raw.push(CmdKEntry {
+                icon: "arrow.clockwise", title: "Relaunch BloodTorrent",
+                subtitle: "Restart app and daemon cleanly",
+                kind: "action", arg1: "relaunch", arg2: "", arg3: "", port: 0u64, busy: false, score: sr + 85u64,
+            })
+        }
+    }
+
+    // Active transfers
+    for i in 0u64..st.transfers.len() {
+        let t = st.transfers[i]
+        let sub = if is_tv && is_castable_kind(t.content_kind) { "Cast to ${st.target_name}" } else { "Download · ${torr_app.ipc.fmt_size(t.total_bytes)}" }
+        let sc = score_cmdk_match(ql, t.name, sub, "download transfer watch stream ${t.content_kind} ${t.format_label}")
+        if sc > 0u64 {
+            raw.push(CmdKEntry {
+                icon: kind_icon_name(t.content_kind), title: t.name.clone(), subtitle: move sub,
+                kind: "transfer", arg1: t.info_hash.clone(), arg2: t.content_kind.clone(), arg3: t.output_folder.clone(),
+                port: 0u64, busy: false, score: sc + 50u64,
+            })
+        }
+    }
+
+    // Library items
+    for i in 0u64..st.library.len() {
+        let item = st.library[i]
+        let verb = if is_tv && is_castable_kind(item.content_kind) { "Cast to ${st.target_name}" } else { "Library · ${torr_app.ipc.fmt_size(item.total_bytes)}" }
+        let sc = score_cmdk_match(ql, item.name, verb, "library movie video music book comic ${item.content_kind} ${item.format_label}")
+        if sc > 0u64 {
+            raw.push(CmdKEntry {
+                icon: kind_icon_name(item.content_kind), title: item.name.clone(), subtitle: move verb,
+                kind: "library", arg1: item.info_hash.clone(), arg2: item.main_file.clone(), arg3: "${item.content_kind}|${item.dir}",
+                port: 0u64, busy: false, score: sc + 40u64,
+            })
+        }
+    }
+
+    // Output devices (This Mac + discovered TVs)
+    let smac = score_cmdk_match(ql, "Play on This Mac", "Local player (IINA / VLC)", "output device mac local")
+    if smac > 0u64 {
+        raw.push(CmdKEntry {
+            icon: "laptopcomputer", title: "Play on This Mac",
+            subtitle: if !is_tv { "Selected · Local player" } else { "Switch output to this Mac" },
+            kind: "mac", arg1: "", arg2: "", arg3: "", port: 0u64, busy: false, score: smac + 20u64,
+        })
+    }
+    for i in 0u64..st.devices.len() {
+        let d = st.devices[i]
+        let sel = d.ip == st.target_ip
+        let sub = if sel { "Selected · ${d.ip}" } else if d.busy { "In use · ${d.ip}" } else { "Ready · ${d.ip}" }
+        let sc = score_cmdk_match(ql, d.name, sub, "tv cast chromecast output device")
+        if sc > 0u64 {
+            raw.push(CmdKEntry {
+                icon: "tv", title: d.name.clone(), subtitle: move sub,
+                kind: "tv", arg1: d.ip.clone(), arg2: d.name.clone(), arg3: d.status.clone(),
+                port: d.port, busy: d.busy, score: sc + 30u64,
+            })
+        }
+    }
+
+    // Core Quick Actions
+    let a_paste = score_cmdk_match(ql, "Paste Magnet from Clipboard", "Add or watch link in clipboard (Cmd+Shift+V)", "paste clipboard magnet link")
+    if a_paste > 0u64 {
+        raw.push(CmdKEntry { icon: "doc.on.clipboard", title: "Paste Magnet from Clipboard", subtitle: "Cmd+Shift+V", kind: "action", arg1: "paste", arg2: "", arg3: "", port: 0u64, busy: false, score: a_paste + 15u64 })
+    }
+    let a_file = score_cmdk_match(ql, "Open File or Torrent...", "Choose a local movie, book, or .torrent (Cmd+O)", "open file picker torrent movie")
+    if a_file > 0u64 {
+        raw.push(CmdKEntry { icon: "folder", title: "Open File or Torrent...", subtitle: "Cmd+O", kind: "action", arg1: "open_file", arg2: "", arg3: "", port: 0u64, busy: false, score: a_file + 14u64 })
+    }
+    let a_scan = score_cmdk_match(ql, "Scan Wi-Fi for TVs", "Refresh Chromecast / Google TV list", "scan refresh wifi tv chromecast")
+    if a_scan > 0u64 {
+        raw.push(CmdKEntry { icon: "arrow.clockwise", title: "Scan Wi-Fi for TVs", subtitle: "Discover TVs on local network", kind: "action", arg1: "scan", arg2: "", arg3: "", port: 0u64, busy: false, score: a_scan + 12u64 })
+    }
+    let a_dir = score_cmdk_match(ql, "Open Downloads Folder", "Reveal downloads folder in Finder", "downloads folder finder reveal")
+    if a_dir > 0u64 {
+        raw.push(CmdKEntry { icon: "folder.fill", title: "Open Downloads Folder", subtitle: "Open in Finder", kind: "action", arg1: "open_dir", arg2: "", arg3: "", port: 0u64, busy: false, score: a_dir + 11u64 })
+    }
+    if st.login_status != 3u64 {
+        let on = st.login_status == 1u64
+        let ltitle = if on { "Disable Launch at Login" } else { "Enable Launch at Login" }
+        let a_login = score_cmdk_match(ql, ltitle, "Start BloodTorrent when you sign in to macOS", "login startup boot autostart")
+        if a_login > 0u64 {
+            raw.push(CmdKEntry { icon: "power", title: ltitle, subtitle: if on { "Currently enabled" } else { "Currently off" }, kind: "action", arg1: "login", arg2: "", arg3: "", port: 0u64, busy: false, score: a_login + 9u64 })
+        }
+    }
+    let a_dl = score_cmdk_match(ql, "Go to Downloads", "Cmd+1", "tab downloads queue")
+    if a_dl > 0u64 && st.active_tab != 0u8 {
+        raw.push(CmdKEntry { icon: "arrow.down.circle", title: "Go to Downloads", subtitle: "Cmd+1", kind: "action", arg1: "tab_0", arg2: "", arg3: "", port: 0u64, busy: false, score: a_dl + 8u64 })
+    }
+    let a_lib = score_cmdk_match(ql, "Go to Library", "Cmd+2", "tab library movies")
+    if a_lib > 0u64 && st.active_tab != 1u8 {
+        raw.push(CmdKEntry { icon: "tray.full", title: "Go to Library", subtitle: "Cmd+2", kind: "action", arg1: "tab_1", arg2: "", arg3: "", port: 0u64, busy: false, score: a_lib + 8u64 })
+    }
+
+    // Insertion-sort descending by score and cap to 10 visible results
+    let n = raw.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && raw[j].score > raw[j - 1u64].score {
+            let tmp = raw[j].clone()
+            raw[j] = raw[j - 1u64].clone()
+            raw[j - 1u64] = move tmp
+            j -= 1u64
+        }
+    }
+    let capped: Vec<CmdKEntry> = []
+    let lim = if n > 10u64 { 10u64 } else { n }
+    for i in 0u64..lim { capped.push(raw[i].clone()) }
+    capped
+}
+
+priv fn sanitize_menu_cell(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '\t' || b == '\n' || b == '\r' { out.push_byte(' ') }
+        else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sync_status_bar(mut st: AppState) needs { torr_app.ipc.MacUiBridge } {
+    if st.status_handle == 0u64 { return }
+    let mode: u64 = if st.cast_active { 2u64 } else if st.local_net_denied { 3u64 } else if st.dl_bps > 0u64 { 1u64 } else { 0u64 }
+    let title = if st.dl_bps > 0u64 {
+        torr_app.ipc.fmt_speed(st.dl_bps)
+    } else if st.cast_active {
+        "TV"
+    } else {
+        ""
+    }
+    torr_app.ipc.status_set_mode(st.status_handle, mode)
+    torr_app.ipc.status_set_title(st.status_handle, title)
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    if st.cast_active {
+        let state_lbl = if st.cast_state == "PAUSED" { "Paused" } else if st.cast_state == "PREPARING" { "Connecting" } else { "Playing" }
+        let hdr = "Casting · ${sanitize_menu_cell(trunc_label(st.cast_title, 34u64))} ($state_lbl)"
+        out.push_str("H\t$hdr\n")
+        let paused = st.cast_state == "PAUSED"
+        out.push_str(if paused { "I\t10\t0\t1\t\t\tResume on ${sanitize_menu_cell(st.cast_device)}\tplay.fill\n" } else { "I\t10\t0\t1\t\t\tPause on ${sanitize_menu_cell(st.cast_device)}\tpause.fill\n" })
+        out.push_str("I\t12\t0\t1\t\t\tBack 30s\tgobackward.30\n")
+        out.push_str("I\t13\t0\t1\t\t\tForward 30s\tgoforward.30\n")
+        out.push_str("I\t11\t0\t1\t\t\tStop Casting\tstop.fill\tred\n")
+        out.push_str("S\n")
+    } else if !st.transfers.is_empty() {
+        let spd = if st.dl_bps > 0u64 { " · ${torr_app.ipc.fmt_speed(st.dl_bps)}" } else { "" }
+        out.push_str("H\t${st.transfers.len()} active download(s)$spd\n")
+        out.push_str("S\n")
+    } else {
+        out.push_str("H\tBloodTorrent · Ready\n")
+        out.push_str("S\n")
+    }
+
+    if st.local_net_denied {
+        out.push_str("I\t6\t0\t1\t\t\tLocal Network Access Needed...\texclamationmark.triangle.fill\tamber\n")
+        out.push_str("I\t7\t0\t1\t\t\tRelaunch BloodTorrent\tarrow.clockwise\n")
+        out.push_str("S\n")
+    }
+
+    // Play On submenu
+    let is_tv = !st.target_ip.is_empty()
+    out.push_str("B\tPlay On\t${if is_tv { "tv" } else { "laptopcomputer" }}\n")
+    out.push_str("I\t30\t${if !is_tv { "1" } else { "0" }}\t1\t\t\tThis Mac\tlaptopcomputer\n")
+    for i in 0u64..st.devices.len() {
+        if i >= 12u64 { break }
+        let d = st.devices[i]
+        let sel = if d.ip == st.target_ip { "1" } else { "0" }
+        let tag = 100u64 + i
+        out.push_str("I\t$tag\t$sel\t1\t\t\t${sanitize_menu_cell(d.name)}\ttv\n")
+    }
+    out.push_str("S\n")
+    out.push_str("I\t5\t0\t1\t\t\tScan Wi-Fi for TVs\tarrow.clockwise\n")
+    out.push_str("E\n")
+
+    out.push_str("S\n")
+    out.push_str("I\t1\t0\t1\t\t\tShow BloodTorrent\tmacwindow\n")
+    out.push_str("I\t2\t0\t1\t\t\tPaste Magnet & Watch\tdoc.on.clipboard\n")
+    out.push_str("I\t3\t0\t1\t\t\tOpen File or Torrent...\tfolder\n")
+    out.push_str("I\t4\t0\t1\t\t\tOpen Downloads Folder\tfolder.fill\n")
+    if st.login_status != 3u64 {
+        out.push_str("S\n")
+        let ck = if st.login_status == 1u64 { "1" } else { "0" }
+        out.push_str("I\t20\t$ck\t1\t\t\tLaunch at Login\tpower\n")
+    }
+    out.push_str("S\n")
+    out.push_str("I\t99\t0\t1\tq\tc\tQuit BloodTorrent\n")
+
+    let spec = std.bytes.Bytes.into_str_lossy(move out)
+    if spec != st.last_menu_sig {
+        st.last_menu_sig = spec.clone()
+        torr_app.ipc.status_set_menu(st.status_handle, spec)
+    }
+}
+
+priv fn exec_cmdk_entry(
+    mut st: AppState,
+    entry: CmdKEntry,
+    tx: std.sync.Sink<WorkerJob>,
+    wake_w: i32,
+) needs { std.sys.Env, torr_app.ipc.MacUiBridge } {
+    st.cmdk_open = false
+    st.cmdk_field.set("")
+    st.cmdk_selected = 0u64
+    if entry.kind == "transfer" {
+        st.active_tab = 0u8
+        start_playback_request(mut st, tx, .Some(entry.arg1.clone()), .None, entry.arg2)
+    } else if entry.kind == "library" {
+        let sep = try { entry.arg3.find("|")? } catch { _ => entry.arg3.len() }
+        let ckind = entry.arg3[0..sep].clone()
+        let dir_path = if sep + 1u64 < entry.arg3.len() { entry.arg3[(sep + 1u64)..entry.arg3.len()].clone() } else { "" }
+        if ckind == "files" || (ckind == "comic" && entry.arg2.is_empty()) {
+            let target = if !dir_path.is_empty() { dir_path } else { entry.arg2.clone() }
+            if !target.is_empty() { let _ = torr_app.ipc.reveal_in_finder(target, false) }
+        } else if !entry.arg2.is_empty() {
+            start_playback_request(mut st, tx, .None, .Some(entry.arg2.clone()), ckind)
+        } else {
+            start_playback_request(mut st, tx, .Some(entry.arg1.clone()), .None, ckind)
+        }
+    } else if entry.kind == "mac" {
+        st.user_picked_output = true
+        st.target_ip = ""
+        st.target_name = "This Mac"
+        st.target_port = 0u64
+        st.target_busy = false
+        st.target_status = ""
+        st.allow_busy_tv = false
+        set_toast(mut st, "Output set to This Mac", false)
+    } else if entry.kind == "tv" {
+        st.user_picked_output = true
+        st.target_ip = entry.arg1.clone()
+        st.target_name = entry.arg2.clone()
+        st.target_port = entry.port
+        st.target_busy = entry.busy
+        st.target_status = entry.arg3.clone()
+        st.allow_busy_tv = false
+        set_toast(mut st, "Output set to ${entry.arg2}", false)
+    } else if entry.kind == "action" {
+        if entry.arg1 == "paste" {
+            let clip = torr_app.ipc.read_clipboard()
+            if clip.is_empty() { set_toast(mut st, "Your clipboard is empty", true) }
+            else if clip.starts_with("magnet:") || clip.ends_with(".torrent") || clip.starts_with("/") { launch_source_async(mut st, tx, clip) }
+            else { st.input_field.set(clip); set_toast(mut st, "Pasted from clipboard", false) }
+        } else if entry.arg1 == "open_file" {
+            let chosen = torr_app.ipc.pick_file()
+            if !chosen.is_empty() { launch_source_async(mut st, tx, chosen) }
+        } else if entry.arg1 == "scan" {
+            st.scanning_tvs = true
+            dispatch_job(tx, WorkerJob.ScanTvs { notify: true })
+        } else if entry.arg1 == "open_dir" {
+            let dir = if st.download_dir.is_empty() { "${torr_app.ipc.home_dir()}/Downloads/torr" } else { st.download_dir.clone() }
+            let _ = torr_app.ipc.reveal_in_finder(dir, false)
+        } else if entry.arg1 == "cast_toggle" && st.cast_active {
+            let is_paused = st.cast_state == "PAUSED"
+            st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0 })
+        } else if entry.arg1 == "cast_stop" && st.cast_active {
+            st.cast_active = false
+            st.cast_state = "IDLE"
+            st.pending_seek_secs = .None
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0 })
+        } else if entry.arg1 == "open_perm" {
+            st.perm_opened_settings = true
+            let _ = torr_app.ipc.open_local_network_settings()
+            dispatch_job(tx, WorkerJob.CheckPermissions { ip: st.target_ip.clone() })
+        } else if entry.arg1 == "relaunch" {
+            st.busy_action = "Relaunching..."
+            dispatch_job(tx, WorkerJob.StopDaemonForRelaunch)
+        } else if entry.arg1 == "login" && st.login_status != 3u64 {
+            let want = st.login_status != 1u64
+            if torr_app.ipc.login_item_set(want, wake_w) {
+                st.login_status = if want { 1u64 } else { 0u64 }
+                set_toast(mut st, if want { "Launch at Login enabled" } else { "Launch at Login disabled" }, false)
+            }
+        } else if entry.arg1 == "tab_0" {
+            st.active_tab = 0u8
+        } else if entry.arg1 == "tab_1" {
+            st.active_tab = 1u8
+            dispatch_job(tx, WorkerJob.SyncLibrary)
+        }
+    }
+}
+
+priv fn drain_native_events(
+    mut st: AppState,
+    tx: std.sync.Sink<WorkerJob>,
+    wake_w: i32,
+) needs { std.sys.Env, torr_app.ipc.MacUiBridge } {
+    st.drop_hovering = torr_app.ipc.file_drop_hovering()
+    loop {
+        let dropped = torr_app.ipc.poll_dropped_item()
+        if dropped.is_empty() { break }
+        launch_source_async(mut st, tx, dropped)
+    }
+
+    let ls = torr_app.ipc.login_item_status()
+    if ls != st.login_status { st.login_status = ls }
+
+    loop {
+        let cmd = torr_app.ipc.status_poll(st.status_handle)
+        if cmd == 0u64 { break }
+        if cmd == 1u64 {
+            torr_app.ipc.activate_app()
+        } else if cmd == 2u64 {
+            torr_app.ipc.activate_app()
+            let clip = torr_app.ipc.read_clipboard()
+            if clip.is_empty() { set_toast(mut st, "Your clipboard is empty", true) }
+            else { launch_source_async(mut st, tx, clip) }
+        } else if cmd == 3u64 {
+            torr_app.ipc.activate_app()
+            let chosen = torr_app.ipc.pick_file()
+            if !chosen.is_empty() { launch_source_async(mut st, tx, chosen) }
+        } else if cmd == 4u64 {
+            let dir = if st.download_dir.is_empty() { "${torr_app.ipc.home_dir()}/Downloads/torr" } else { st.download_dir.clone() }
+            let _ = torr_app.ipc.reveal_in_finder(dir, false)
+        } else if cmd == 5u64 {
+            st.scanning_tvs = true
+            dispatch_job(tx, WorkerJob.ScanTvs { notify: true })
+        } else if cmd == 6u64 {
+            st.perm_opened_settings = true
+            let _ = torr_app.ipc.open_local_network_settings()
+            dispatch_job(tx, WorkerJob.CheckPermissions { ip: st.target_ip.clone() })
+        } else if cmd == 7u64 {
+            st.busy_action = "Relaunching..."
+            dispatch_job(tx, WorkerJob.StopDaemonForRelaunch)
+        } else if cmd == 10u64 && st.cast_active {
+            let is_paused = st.cast_state == "PAUSED"
+            st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0 })
+        } else if cmd == 11u64 && st.cast_active {
+            st.cast_active = false
+            st.cast_state = "IDLE"
+            st.pending_seek_secs = .None
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0 })
+        } else if (cmd == 12u64 || cmd == 13u64) && st.cast_active {
+            let delta = if cmd == 12u64 { -30.0 } else { 30.0 }
+            let next = st.cast_time + delta
+            let clamped = if next < 0.0 { 0.0 } else if st.cast_duration > 0.0 && next > st.cast_duration { st.cast_duration } else { next }
+            st.cast_time = clamped
+            st.pending_seek_secs = .None
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+            dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: clamped })
+        } else if cmd == 20u64 && st.login_status != 3u64 {
+            let want = st.login_status != 1u64
+            if torr_app.ipc.login_item_set(want, wake_w) {
+                st.login_status = if want { 1u64 } else { 0u64 }
+            }
+        } else if cmd == 30u64 {
+            st.user_picked_output = true
+            st.target_ip = ""
+            st.target_name = "This Mac"
+            st.target_port = 0u64
+            st.target_busy = false
+            st.target_status = ""
+            st.allow_busy_tv = false
+        } else if cmd >= 100u64 && cmd < 120u64 {
+            let idx = cmd - 100u64
+            if idx < st.devices.len() {
+                let d = st.devices[idx]
+                st.user_picked_output = true
+                st.target_ip = d.ip.clone()
+                st.target_name = d.name.clone()
+                st.target_port = d.port
+                st.target_busy = d.busy
+                st.target_status = d.status.clone()
+                st.allow_busy_tv = false
+            }
+        } else if cmd == 99u64 {
+            st.want_quit = true
+        }
+    }
+}
+
 priv fn handle_msg(
     mut st: AppState,
     move msg: Msg,
     tx: std.sync.Sink<WorkerJob>,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    perm_denied: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut cmds: ui.Cmds<Msg>,
     wake_r: i32,
+    wake_w: i32,
 ) needs { std.sys.Env, torr_app.ipc.IpcBridge, torr_app.ipc.MacUiBridge } {
     match move msg {
         .WorkerReady => {
             torr_app.ipc.drain_wake(wake_r)
-            apply_worker_events(mut st, events)
+            apply_worker_events(mut st, events, perm_denied)
+            drain_native_events(mut st, tx, wake_w)
         },
         .UiTick => {
+            st.reduce_motion = torr_app.ipc.reduce_motion()
             if st.toast_ticks > 0u64 {
                 st.toast_ticks -= 1u64
                 if st.toast_ticks == 0u64 { st.toast_msg = "" }
@@ -932,9 +1484,9 @@ priv fn handle_msg(
         .WatchTransfer { hash, content_kind } => {
             start_playback_request(mut st, tx, .Some(hash), .None, content_kind)
         },
-        .OpenTransferFolder { path } => {
+        .RevealPath { path, select_file } => {
             if !path.is_empty() {
-                dispatch_job(tx, WorkerJob.OpenPath { path: move path })
+                let _ = torr_app.ipc.reveal_in_finder(path, select_file)
             }
         },
         .TogglePause { hash, paused } => {
@@ -975,7 +1527,7 @@ priv fn handle_msg(
         },
         .OpenDownloadsFolder => {
             let dir = if st.download_dir.is_empty() { "${torr_app.ipc.home_dir()}/Downloads/torr" } else { st.download_dir.clone() }
-            dispatch_job(tx, WorkerJob.OpenPath { path: move dir })
+            let _ = torr_app.ipc.reveal_in_finder(dir, false)
         },
         .CastControl { action, val } => {
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
@@ -1022,8 +1574,71 @@ priv fn handle_msg(
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_000_000_000u64
             dispatch_job(tx, WorkerJob.CastSubtitle { track_id: next_sub })
         },
+        .OpenLocalNetSettings => {
+            st.perm_opened_settings = true
+            let _ = torr_app.ipc.open_local_network_settings()
+            dispatch_job(tx, WorkerJob.CheckPermissions { ip: st.target_ip.clone() })
+        },
+        .RelaunchApp => {
+            st.busy_action = "Relaunching..."
+            dispatch_job(tx, WorkerJob.StopDaemonForRelaunch)
+        },
+        .ToggleLoginItem => {
+            if st.login_status != 3u64 {
+                let want = st.login_status != 1u64
+                if torr_app.ipc.login_item_set(want, wake_w) {
+                    st.login_status = if want { 1u64 } else { 0u64 }
+                    set_toast(mut st, if want { "Launch at Login enabled" } else { "Launch at Login disabled" }, false)
+                }
+            }
+        },
+        .ToggleCmdK => {
+            st.cmdk_open = !st.cmdk_open
+            if st.cmdk_open {
+                st.show_output_menu = false
+                st.cmdk_field.set("")
+                st.cmdk_selected = 0u64
+                cmds.focus(ui.key("window-stack").child("cmdk-layer").child("cmdk-pos").child("cmdk-card").child("cmdk-in-row").child("cmdk-in"))
+            }
+        },
+        .CloseCmdK => {
+            st.cmdk_open = false
+            st.cmdk_field.set("")
+            st.cmdk_selected = 0u64
+        },
+        .CmdKFieldEdit { change } => {
+            let _ = st.cmdk_field.apply_change(change)
+            st.cmdk_selected = 0u64
+        },
+        .CmdKMove { delta } => {
+            let rows = build_cmdk_entries(st)
+            if rows.is_empty() {
+                st.cmdk_selected = 0u64
+            } else {
+                let n = rows.len()
+                if delta < 0i64 {
+                    st.cmdk_selected = if st.cmdk_selected == 0u64 { n - 1u64 } else { st.cmdk_selected - 1u64 }
+                } else {
+                    st.cmdk_selected = (st.cmdk_selected + 1u64) % n
+                }
+            }
+        },
+        .CmdKRunSelected => {
+            let rows = build_cmdk_entries(st)
+            if !rows.is_empty() {
+                let idx = if st.cmdk_selected < rows.len() { st.cmdk_selected } else { 0u64 }
+                exec_cmdk_entry(mut st, rows[idx].clone(), tx, wake_w)
+            }
+        },
+        .CmdKRunIdx { idx } => {
+            let rows = build_cmdk_entries(st)
+            if idx < rows.len() {
+                exec_cmdk_entry(mut st, rows[idx].clone(), tx, wake_w)
+            }
+        },
         .DismissAll => {
-            if st.show_output_menu { st.show_output_menu = false }
+            if st.cmdk_open { st.cmdk_open = false; st.cmdk_field.set(""); st.cmdk_selected = 0u64 }
+            else if st.show_output_menu { st.show_output_menu = false }
             else if !st.confirm_remove.is_empty() { st.confirm_remove = "" }
             else if !st.toast_msg.is_empty() { st.toast_msg = ""; st.toast_ticks = 0u64 }
         },
@@ -1032,6 +1647,7 @@ priv fn handle_msg(
             st.toast_ticks = 0u64
         },
     }
+    sync_status_bar(mut st)
 }
 
 // ============================================================================
@@ -1147,7 +1763,15 @@ priv fn kind_done_verb(kind: str) -> str {
 }
 
 /// Fluid responsive progress bar using a 2-column fractional grid (never breaks on window resize!).
-priv fn draw_fluid_progress(mut v: ui.View<Msg>, key: str, pct: f64, done: bool) {
+priv fn draw_spinner(mut v: ui.View<Msg>, key: str, sz: f32, col: ui.Color, reduce_motion: bool) {
+    if reduce_motion {
+        draw_icon(mut v, key, "ellipsis", sz, col)
+    } else {
+        ui.kit.spinner(mut v, key, sz, col)
+    }
+}
+
+priv fn draw_fluid_progress(mut v: ui.View<Msg>, key: str, pct: f64, done: bool, reduce_motion: bool) {
     let frac = ui.clamp01((pct / 100.0).to_f32())
     let rest = 1.0 - frac
     let cols: [ui.GridTrack; 2] = if frac <= 0.002 {
@@ -1162,8 +1786,8 @@ priv fn draw_fluid_progress(mut v: ui.View<Msg>, key: str, pct: f64, done: bool)
         corners: .Capsule,
         bg: .Some(if done { c_green() } else { c_crimson() }),
         opacity: if frac > 0.002 { 1.0 } else { 0.0 },
-        animate: true,
-        transition: .Curve(ui.motion.SETTLE.enter),
+        animate: !reduce_motion,
+        transition: .Curve(motion.SETTLE.enter),
     })
     v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: rail_st }, cols, { mut v =>
         v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: fill_st })
@@ -1175,17 +1799,22 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
     // Native macOS keyboard shortcuts (pkg/ui automatically gives focused text fields precedence!)
     v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, Msg.SelectTab { tab: 0u8 })
     v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, Msg.SelectTab { tab: 1u8 })
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.ToggleCmdK)
     v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.OpenFilePicker)
     v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true, shift: true }, Msg.PasteAndWatch)
     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.DismissAll)
-    if st.cast_active {
+    if st.cast_active && !st.cmdk_open {
         v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods {}, Msg.CastTogglePlayPause)
         v.key(ui.KeyIn.Left, ui.Mods {}, Msg.CastSeekDelta { delta: -15.0 })
         v.key(ui.KeyIn.Right, ui.Mods {}, Msg.CastSeekDelta { delta: 15.0 })
     }
 
-    let snap_t = ui.Transition.Curve(ui.motion.SNAP.enter)
-    let quick_t = ui.Transition.Curve(ui.motion.SWIFT.enter)
+    let anim = !st.reduce_motion
+    let dy_sm: f32 = if anim { 6.0 } else { 0.0 }
+    let dy_pop: f32 = if anim { -6.0 } else { 0.0 }
+    let dy_rem: f32 = if anim { 10.0 } else { 0.0 }
+    let snap_t = ui.Transition.Curve(motion.SNAP.enter)
+    let quick_t = ui.Transition.Curve(motion.SWIFT.enter)
 
     let st_root = v.style(ui.Style { bg: .Some(c_bg()) })
     let st_bar = v.style(ui.Style { bg: .Some(c_bar()), pad: ui.Insets { left: 16.0, top: 12.0, right: 20.0, bottom: 10.0 } })
@@ -1199,25 +1828,25 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
         bg: .Some(c_card_hi()), border: .Some(ui.Color.from_rgb(0xffffffu32, 0.09)), border_w: 1.0,
         radius: 6.5, corners: .Squircle, pad: ui.Insets.xy(16.0, 5.0),
         color: .Some(c_white()), font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD },
-        text_trim: .Cap, animate: true, transition: quick_t,
+        text_trim: .Cap, animate: anim, transition: quick_t,
     })
     let st_seg_off = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(c_card()), pressed_bg: .Some(c_card_hi()),
         radius: 6.5, corners: .Squircle, pad: ui.Insets.xy(16.0, 5.0),
         color: .Some(c_sub()), hover_color: .Some(c_white()), font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM },
-        text_trim: .Cap, animate: true, transition: quick_t,
+        text_trim: .Cap, animate: anim, transition: quick_t,
     })
     let st_out_btn = v.style(ui.Style {
         bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), pressed_bg: .Some(c_card_press()),
         border: .Some(c_border()), hover_border: .Some(c_border_hi()),
         border_w: 1.0, radius: 8.5, corners: .Squircle, pad: ui.Insets.xy(11.0, 6.0),
-        animate: true, transition: quick_t,
+        animate: anim, transition: quick_t,
     })
     let st_out_btn_tv = v.style(ui.Style {
         bg: .Some(c_crimson_soft()), hover_bg: .Some(ui.Color.from_rgb(0xe5283bu32, 0.24)),
         pressed_bg: .Some(ui.Color.from_rgb(0xe5283bu32, 0.30)),
         border: .Some(c_crimson_ring()), border_w: 1.0, radius: 8.5, corners: .Squircle,
-        pad: ui.Insets.xy(11.0, 6.0), animate: true, transition: quick_t,
+        pad: ui.Insets.xy(11.0, 6.0), animate: anim, transition: quick_t,
     })
     let st_stage = v.style(ui.Style {
         bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0,
@@ -1227,19 +1856,19 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
     let st_card = v.style(ui.Style {
         bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0,
         radius: 13.0, corners: .Squircle, pad: ui.Insets.all(18.0),
-        fade_enter: true, enter_dy: 6.0, animate: true, transition: snap_t,
+        fade_enter: anim, enter_dy: dy_sm, animate: anim, transition: snap_t,
     })
     let st_dev_on = v.style(ui.Style {
         bg: .Some(c_crimson_soft()), hover_bg: .Some(ui.Color.from_rgb(0xe5283bu32, 0.24)),
         pressed_bg: .Some(ui.Color.from_rgb(0xe5283bu32, 0.30)),
         border: .Some(c_crimson_ring()), border_w: 1.0, radius: 10.0, corners: .Squircle,
-        pad: ui.Insets.xy(12.0, 9.0), animate: true, transition: quick_t,
+        pad: ui.Insets.xy(12.0, 9.0), animate: anim, transition: quick_t,
     })
     let st_dev_off = v.style(ui.Style {
         bg: .Some(c_input()), hover_bg: .Some(c_card_hi()), pressed_bg: .Some(c_card_press()),
         border: .Some(c_border()), hover_border: .Some(c_border_hi()),
         border_w: 1.0, radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(12.0, 9.0),
-        animate: true, transition: quick_t,
+        animate: anim, transition: quick_t,
     })
     let st_input = v.style(ui.Style {
         bg: .Some(c_input()), border: .Some(c_border_hi()),
@@ -1253,26 +1882,26 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
         bg: .Some(c_crimson()), hover_bg: .Some(c_crimson_hi()), pressed_bg: .Some(c_crimson_deep()),
         radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(18.0, 10.0),
         shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.24,
-        animate: true, transition: quick_t,
+        animate: anim, transition: quick_t,
     })
     let st_ghost_btn = v.style(ui.Style {
         bg: .Some(c_card_hi()), hover_bg: .Some(c_card_press()), pressed_bg: .Some(ui.Color.from_rgb(0x2c2c38u32, 1.0)),
         border: .Some(c_border()), hover_border: .Some(c_border_hi()),
         border_w: 1.0, radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 8.0),
-        animate: true, transition: quick_t,
+        animate: anim, transition: quick_t,
     })
     let st_sm_btn = v.style(ui.Style {
         bg: .Some(c_card_hi()), hover_bg: .Some(c_card_press()), pressed_bg: .Some(ui.Color.from_rgb(0x2d2d39u32, 1.0)),
         border: .Some(c_border()), hover_border: .Some(c_border_hi()), border_w: 1.0,
         radius: 7.5, corners: .Squircle, pad: ui.Insets.xy(11.0, 6.0),
         color: .Some(c_white()), font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM },
-        text_trim: .Cap, animate: true, transition: quick_t,
+        text_trim: .Cap, animate: anim, transition: quick_t,
     })
     let st_sm_red = v.style(ui.Style {
         bg: .Some(c_crimson()), hover_bg: .Some(c_crimson_hi()), pressed_bg: .Some(c_crimson_deep()),
         radius: 7.5, corners: .Squircle, pad: ui.Insets.xy(12.0, 6.0),
         color: .Some(c_white()), font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD },
-        text_trim: .Cap, animate: true, transition: quick_t,
+        text_trim: .Cap, animate: anim, transition: quick_t,
     })
     let st_hero_h1 = v.style(ui.Style { color: .Some(c_white()), font: ui.Font { size_pt: 28.0, face: ui.FACE_BOLD, align: ui.TextAlign.Center } })
     let st_hero_sub = v.style(ui.Style { color: .Some(c_sub()), font: ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR, align: ui.TextAlign.Center } })
@@ -1297,17 +1926,17 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
         bg: .Some(c_card_hi()), border: .Some(c_border_hi()), border_w: 1.0,
         radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 9.0),
         shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.32,
-        fade_enter: true, fade_exit: true, enter_dy: 6.0, animate: true, transition: quick_t,
+        fade_enter: anim, fade_exit: anim, enter_dy: dy_sm, animate: anim, transition: quick_t,
     })
     let st_toast_err = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x281317u32, 1.0)), border: .Some(c_crimson_ring()), border_w: 1.0,
         radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 9.0),
         shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.36,
-        fade_enter: true, fade_exit: true, enter_dy: 6.0, animate: true, transition: quick_t,
+        fade_enter: anim, fade_exit: anim, enter_dy: dy_sm, animate: anim, transition: quick_t,
     })
     let st_remote = v.style(ui.Style {
         bg: .Some(c_bar()), pad: ui.Insets.xy(22.0, 12.0),
-        fade_enter: true, enter_dy: 10.0, animate: true, transition: snap_t,
+        fade_enter: anim, enter_dy: dy_rem, animate: anim, transition: snap_t,
     })
     let st_badge_pill = v.style(ui.Style {
         bg: .Some(c_input()), border: .Some(c_border()), border_w: 1.0,
@@ -1338,15 +1967,20 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                     v.button_styled("tab-l", lib_lbl, if st.active_tab == 1u8 { st_seg_on } else { st_seg_off }, Msg.SelectTab { tab: 1u8 })
                 })
 
-                v.row("bar-r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 10.0 }, { mut v =>
+                v.row("bar-r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, { mut v =>
                     if is_busy {
                         v.row("busy-pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }, { mut v =>
-                            ui.kit.spinner(mut v, "busy-spin", 13.0, c_crimson_hi())
+                            draw_spinner(mut v, "busy-spin", 13.0, c_crimson_hi(), st.reduce_motion)
                             v.text("busy-txt", st.busy_action, st_muted_txt)
                         })
                     } else if st.dl_bps > 0u64 {
                         v.text("spd", "↓ ${torr_app.ipc.fmt_speed(st.dl_bps)}", st_speed_txt)
                     }
+                    v.row("cmdk-btn", ui.Box { style: st_out_btn, w: .Hug, h: .Hug, align: .Center, gap: 5.0 }, { mut v =>
+                        draw_icon(mut v, "cmdk-ic", "magnifyingglass", 12.0, c_sub())
+                        v.text("cmdk-k", "⌘K", st_muted_txt)
+                    })
+                    v.on_click(Msg.ToggleCmdK)
                     v.row("out-pick", ui.Box { style: if is_tv { st_out_btn_tv } else { st_out_btn }, w: .Hug, h: .Hug, align: .Center, gap: 7.0 }, { mut v =>
                         draw_icon(mut v, "out-ic", if is_tv { "tv" } else { "laptopcomputer" }, 13.0, if is_tv { c_crimson_hi() } else { c_sub() })
                         v.text("out-nm", out_label, st_btn_txt)
@@ -1359,6 +1993,42 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                 })
             })
             v.rect("bar-sep", ui.Box { style: st_line, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+            // ---- LOCAL NETWORK PERMISSION BANNER (Hex-style: Denied / Waiting / Stale recovery) ----
+            if st.local_net_denied {
+                let perm_stale = st.perm_opened_settings && st.perm_denied_polls >= 4u64
+                let perm_title = if perm_stale {
+                    "Still blocked by macOS Local Network?"
+                } else if st.perm_opened_settings {
+                    "Waiting for Local Network access"
+                } else {
+                    "Local Network access needed"
+                }
+                let perm_sub = if perm_stale {
+                    "Remove and re-add BloodTorrent in Local Network, then relaunch."
+                } else if st.perm_opened_settings {
+                    "Switch on BloodTorrent in System Settings > Privacy & Security > Local Network."
+                } else {
+                    "Switch on BloodTorrent in System Settings to connect to your TV."
+                }
+                v.row("perm-wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: 20.0, top: 12.0, right: 20.0, bottom: 0.0 } }, { mut v =>
+                    v.row("perm-banner", ui.Box { style: st_warn_bar, w: .Fill, max_w: 820.0, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, { mut v =>
+                        v.row("perm-l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }, { mut v =>
+                            draw_icon(mut v, "perm-ic", "exclamationmark.triangle.fill", 16.0, c_amber())
+                            v.col("perm-c", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
+                                v.text("perm-t", perm_title, st_label)
+                                v.text("perm-s", perm_sub, st_sub_txt)
+                            })
+                        })
+                        v.row("perm-r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                            if st.perm_opened_settings {
+                                v.button_styled("perm-rl", "Relaunch", st_sm_btn, Msg.RelaunchApp)
+                            }
+                            v.button_styled("perm-btn", "Open Settings", st_sm_btn, Msg.OpenLocalNetSettings)
+                        })
+                    })
+                })
+            }
 
             // ---- MAIN STAGE ----
             if st.active_tab == 0u8 && st.transfers.is_empty() {
@@ -1377,7 +2047,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.WatchInput)
                             v.row("go-btn", ui.Box { style: st_cta, w: .Hug, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0 }, { mut v =>
                                 if is_busy {
-                                    ui.kit.spinner(mut v, "go-sp", 14.0, c_white())
+                                    draw_spinner(mut v, "go-sp", 14.0, c_white(), st.reduce_motion)
                                 } else {
                                     draw_icon(mut v, "go-ic", if is_tv { "tv" } else { "plus" }, 13.0, c_white())
                                 }
@@ -1406,7 +2076,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 v.text("w-lbl", "WHERE TO WATCH", st_muted_txt)
                                 v.row("w-scan", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }, { mut v =>
                                     if st.scanning_tvs {
-                                        ui.kit.spinner(mut v, "ws-sp", 11.0, c_muted())
+                                        draw_spinner(mut v, "ws-sp", 11.0, c_muted(), st.reduce_motion)
                                     } else {
                                         draw_icon(mut v, "ws-i", "arrow.clockwise", 11.0, c_muted())
                                     }
@@ -1483,7 +2153,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.WatchInput)
                                 v.row("q-go", ui.Box { style: st_cta, w: .Hug, h: .Fixed { pt: 38.0 }, align: .Center, gap: 7.0 }, { mut v =>
                                     if is_busy {
-                                        ui.kit.spinner(mut v, "qg-sp", 13.0, c_white())
+                                        draw_spinner(mut v, "qg-sp", 13.0, c_white(), st.reduce_motion)
                                     } else {
                                         draw_icon(mut v, "qg-i", if is_tv { "tv" } else { "plus" }, 12.0, c_white())
                                     }
@@ -1537,7 +2207,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                             v.text("mv-st", status_txt, if done { st_green_txt } else { st_sub_txt })
                                         })
 
-                                        draw_fluid_progress(mut v, "mv-prog", pct, done)
+                                        draw_fluid_progress(mut v, "mv-prog", pct, done, st.reduce_motion)
 
                                         v.row("mv-act", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, { mut v =>
                                             v.row("mv-bl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
@@ -1555,9 +2225,9 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                                     }
                                                     if !t.output_folder.is_empty() {
                                                         let is_primary_folder = (t.content_kind == "files") || (t.content_kind == "comic" && !(done && (t.format_label == "CBZ" || t.format_label == "CBR" || t.format_label == "CB7"))) || (t.content_kind == "book" && !done)
-                                                        let flbl = if is_primary_folder { "Open Folder" } else { "Folder" }
+                                                        let flbl = if is_primary_folder { "Reveal in Finder" } else { "Finder" }
                                                         let fstyle = if is_primary_folder && done { st_sm_red } else { st_sm_btn }
-                                                        v.button_styled("mv-fd", flbl, fstyle, Msg.OpenTransferFolder { path: t.output_folder.clone() })
+                                                        v.button_styled("mv-fd", flbl, fstyle, Msg.RevealPath { path: t.output_folder.clone(), select_file: true })
                                                     }
                                                 }
                                                 v.button_styled("mv-ps", if t.paused { "Resume" } else { "Pause" }, st_sm_btn, Msg.TogglePause { hash: t.info_hash.clone(), paused: t.paused })
@@ -1565,7 +2235,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                             v.row("mv-br", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
                                                 if st.confirm_remove == t.info_hash {
                                                     v.button_styled("mv-rk", "Keep Files", st_sm_btn, Msg.ConfirmRemove { hash: t.info_hash.clone(), delete_files: false })
-                                                    v.button_styled("mv-rd", "Delete Files", st_sm_red, Msg.ConfirmRemove { hash: t.info_hash.clone(), delete_files: true })
+                                                    v.button_styled("mv-rd", "Move to Trash", st_sm_red, Msg.ConfirmRemove { hash: t.info_hash.clone(), delete_files: true })
                                                     v.button_styled("mv-rc", "Cancel", st_sm_btn, Msg.CancelRemove)
                                                 } else {
                                                     v.button_styled("mv-rm", "Remove", st_sm_btn, Msg.AskRemove { hash: t.info_hash.clone() })
@@ -1615,8 +2285,9 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                             })
                                         })
                                         v.row("li-r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
-                                            if act_lbl != "Open Folder" && !item.dir.is_empty() {
-                                                v.button_styled("li-fd", "Folder", st_sm_btn, Msg.OpenTransferFolder { path: item.dir.clone() })
+                                            if act_lbl != "Open Folder" && (!item.main_file.is_empty() || !item.dir.is_empty()) {
+                                                let reveal_p = if !item.main_file.is_empty() { item.main_file.clone() } else { item.dir.clone() }
+                                                v.button_styled("li-fd", "Finder", st_sm_btn, Msg.RevealPath { path: move reveal_p, select_file: true })
                                             }
                                             v.button_styled("li-w", act_lbl, st_sm_red, Msg.WatchLibrary { hash: item.info_hash.clone(), file_path: item.main_file.clone(), dir_path: item.dir.clone(), content_kind: item.content_kind.clone() })
                                         })
@@ -1666,8 +2337,10 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             draw_icon(mut v, "rem-ic", "tv.fill", 15.0, c_crimson_hi())
                             v.col("rem-info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
                                 v.text("rem-t", st.cast_title, st_label)
-                                let state_lbl = if st.cast_state == "PAUSED" { "Paused" } else if st.cast_state == "BUFFERING" { "Buffering" } else if st.cast_state == "PLAYING" { "Playing" } else { st.cast_state }
-                                let sub_line = if st.cast_state == "BUFFERING" && st.cast_time < 1.0 {
+                                let state_lbl = if st.cast_state == "PAUSED" { "Paused" } else if st.cast_state == "PREPARING" { "Connecting" } else if st.cast_state == "BUFFERING" { "Buffering" } else if st.cast_state == "PLAYING" { "Playing" } else { st.cast_state }
+                                let sub_line = if st.cast_state == "PREPARING" {
+                                    "${st.cast_device} · Connecting..."
+                                } else if st.cast_state == "BUFFERING" && st.cast_time < 1.0 {
                                     "${st.cast_device} · Buffering..."
                                 } else if st.cast_duration > 0.0 {
                                     "${st.cast_device} · $state_lbl"
@@ -1702,8 +2375,8 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                 bg: .Some(c_popover()), border: .Some(c_border_hi()), border_w: 1.0,
                 radius: 14.0, corners: .Squircle, pad: ui.Insets.all(14.0),
                 shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.48,
-                fade_enter: true, fade_exit: true, enter_dy: -6.0,
-                animate: true, transition: quick_t,
+                fade_enter: anim, fade_exit: anim, enter_dy: dy_pop,
+                animate: anim, transition: quick_t,
             })
             v.stack("tv-popover-layer", ui.Box { style: scrim_st, w: .Fill, h: .Fill }, { mut v =>
                 v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseOutputMenu)
@@ -1718,7 +2391,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 v.text("tp-t", "PLAY ON", st_muted_txt)
                                 v.row("tp-ref", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }, { mut v =>
                                     if st.scanning_tvs {
-                                        ui.kit.spinner(mut v, "tp-sp", 11.0, c_sub())
+                                        draw_spinner(mut v, "tp-sp", 11.0, c_sub(), st.reduce_motion)
                                     } else {
                                         draw_icon(mut v, "tp-ri", "arrow.clockwise", 11.0, c_sub())
                                     }
@@ -1726,6 +2399,13 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 })
                                 v.on_click(Msg.ScanDevices)
                             })
+
+                            if st.local_net_denied {
+                                v.row("tp-perm", ui.Box { style: st_warn_bar, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
+                                    v.text("tp-pt", "Local Network off", st_amber_txt)
+                                    v.button_styled("tp-pb", "Open Settings", st_sm_btn, Msg.OpenLocalNetSettings)
+                                })
+                            }
 
                             v.row("tp-mac", ui.Box { style: if !is_tv { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
                                 v.row("tp-ml", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }, { mut v =>
@@ -1744,7 +2424,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 let sel = d.ip == st.target_ip
                                 let is_our_tv = st.cast_active && d.ip == st.cast_device_ip
                                 let sub_lbl = if is_our_tv {
-                                    if st.cast_state == "PAUSED" { "Paused here" } else { "Playing here" }
+                                    if st.cast_state == "PAUSED" { "Paused here" } else if st.cast_state == "PREPARING" { "Connecting..." } else { "Playing here" }
                                 } else if d.busy {
                                     if d.status.is_empty() { "In use" } else { trunc_label(d.status, 28u64) }
                                 } else {
@@ -1779,6 +2459,94 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                 })
             })
         }
+
+        // ---- CMD+K QUICK-JUMP & SEARCH PALETTE (Blood Hex FindPopover pattern) ----
+        if st.cmdk_open {
+            let scrim_k = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.34)) })
+            let card_k = v.style(ui.Style {
+                overlay: true, blocks_input: true, frost: 0.90,
+                bg: .Some(c_popover()), border: .Some(c_border_hi()), border_w: 1.0,
+                radius: 16.0, corners: .Squircle, pad: ui.Insets.all(14.0),
+                shadow_blur: 30.0, shadow_dy: 14.0, shadow_alpha: 0.56,
+                fade_enter: anim, fade_exit: anim, enter_dy: dy_pop,
+                animate: anim, transition: quick_t,
+            })
+            let rows = build_cmdk_entries(st)
+            v.stack("cmdk-layer", ui.Box { style: scrim_k, w: .Fill, h: .Fill }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseCmdK)
+                v.key(ui.KeyIn.Up, ui.Mods {}, Msg.CmdKMove { delta: -1i64 })
+                v.key(ui.KeyIn.Down, ui.Mods {}, Msg.CmdKMove { delta: 1i64 })
+                v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.CmdKRunSelected)
+                v.rect("cmdk-scrim", ui.Box { w: .Fill, h: .Fill })
+                v.on_click(Msg.CloseCmdK)
+                v.decorative()
+
+                v.col("cmdk-pos", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 20.0, top: 76.0, right: 20.0, bottom: 20.0 } }, { mut v =>
+                    v.col("cmdk-card", ui.Box { style: card_k, w: .Fixed { pt: 500.0 }, h: .Hug, gap: 10.0 }, { mut v =>
+                        v.row("cmdk-in-row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, { mut v =>
+                            draw_icon(mut v, "cmdk-si", "magnifyingglass", 14.0, c_sub())
+                            v.text_field("cmdk-in", "Search library, downloads, TVs, or actions...", st.cmdk_field, ui.FieldSpec {
+                                w: .Fill, h: .Fixed { pt: 36.0 }, style: st_input,
+                            }, { move ch => Msg.CmdKFieldEdit { change: move ch } })
+                            v.on_key(ui.KeyIn.Up, ui.Mods {}, Msg.CmdKMove { delta: -1i64 })
+                            v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.CmdKMove { delta: 1i64 })
+                            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.CmdKRunSelected)
+                            v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseCmdK)
+                        })
+
+                        if rows.is_empty() {
+                            v.row("cmdk-empty", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(8.0, 18.0) }, { mut v =>
+                                v.text("cmdk-et", "No matching items or actions", st_muted_txt)
+                            })
+                        } else {
+                            v.col("cmdk-list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, { mut v =>
+                                for i in 0u64..rows.len() {
+                                    let row = rows[i]
+                                    let sel = i == st.cmdk_selected
+                                    v.row("ck-$i", ui.Box { style: if sel { st_dev_on } else { st_dev_off }, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }, { mut v =>
+                                        v.row("ck-l-$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }, { mut v =>
+                                            draw_icon(mut v, "ck-ic-$i", row.icon, 14.0, if sel { c_crimson_hi() } else { c_sub() })
+                                            v.col("ck-c-$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
+                                                v.text("ck-t-$i", trunc_label(row.title, 44u64), st_label)
+                                                v.text("ck-s-$i", trunc_label(row.subtitle, 54u64), if sel { st_sel_sub } else { st_muted_txt })
+                                            })
+                                        })
+                                        if sel {
+                                            draw_icon(mut v, "ck-ret-$i", "return", 11.0, c_crimson_hi())
+                                        }
+                                    })
+                                    v.on_click(Msg.CmdKRunIdx { idx: i })
+                                }
+                            })
+                        }
+                    })
+                })
+            })
+        }
+
+        // ---- WINDOW DRAG-AND-DROP HOVER OVERLAY (Blood Hex file_drop_mac pattern) ----
+        if st.drop_hovering {
+            let drop_scrim = v.style(ui.Style {
+                overlay: true,
+                bg: .Some(ui.Color.from_rgb(0x09090bu32, 0.78)),
+                pad: ui.Insets.all(24.0),
+            })
+            let drop_frame = v.style(ui.Style {
+                bg: .Some(c_crimson_soft()),
+                border: .Some(c_crimson_hi()),
+                border_w: 2.0,
+                radius: 20.0,
+                corners: .Squircle,
+                pad: ui.Insets.all(32.0),
+            })
+            v.col("drop-layer", ui.Box { style: drop_scrim, w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
+                v.col("drop-box", ui.Box { style: drop_frame, w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }, { mut v =>
+                    draw_icon(mut v, "drop-ic", "arrow.down.doc.fill", 36.0, c_crimson_hi())
+                    v.text("drop-t", "Drop to stream or download", st_hero_h1)
+                    v.text("drop-s", "Release a .torrent file, magnet link, movie, music, or book.", st_hero_sub)
+                })
+            })
+        }
     })
 }
 
@@ -1797,15 +2565,33 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
     defer std.sync.Shared.release_mutex(move events)
     let stop_flag = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move stop_flag)
+    let perm_denied = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move perm_denied)
 
     let job_ch = std.sync.Channel.unbounded<WorkerJob>()
     defer std.sync.Channel.release(move job_ch)
     let job_tx = job_ch.sink()
     defer std.sync.Sink.release(move job_tx)
 
+    let status_h = torr_app.ipc.status_open(wake_w)
+    defer torr_app.ipc.status_close(status_h)
+    defer torr_app.ipc.detach_file_drop()
+
     let st = AppState {
         sock_path: sock.clone(),
         daemon_online: false,
+        local_net_denied: false,
+        perm_opened_settings: false,
+        perm_denied_polls: 0u64,
+        drop_hovering: false,
+        reduce_motion: torr_app.ipc.reduce_motion(),
+        login_status: torr_app.ipc.login_item_status(),
+        status_handle: status_h,
+        last_menu_sig: "",
+        want_quit: false,
+        cmdk_open: false,
+        cmdk_field: ui.TextField {},
+        cmdk_selected: 0u64,
         download_dir: "",
         active_tab: 0u8,
         input_field: ui.TextField {},
@@ -1860,9 +2646,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                 let s = sock.clone()
                 let ev = events.share()
                 let sf = stop_flag.share()
+                let pd = perm_denied.share()
                 defer std.sync.Shared.release_mutex(move ev)
                 defer std.sync.Shared.release_atomic(move sf)
-                run_live_poller(s, ev, sf, wake_w)
+                defer std.sync.Shared.release_atomic(move pd)
+                run_live_poller(s, ev, sf, pd, wake_w)
             }
 
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -1880,7 +2668,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                 theme: ui.tokens.Theme.Dark,
             }
 
-            while !r.should_exit() {
+            while !r.should_exit() && !st.want_quit {
                 clean = false
                 r.sh.clear()
                 r.sh.window_with(ui.app.MAIN, "BloodTorrent", spec)
@@ -1895,13 +2683,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                 if !opened {
                     if !r.is_open(ui.app.MAIN) { clean = true; exit_code = 2u8; break }
                     opened = true
+                    let _ = torr_app.ipc.attach_file_drop("BloodTorrent", wake_w)
+                    sync_status_bar(mut st)
                 }
                 let pump = r.begin_pre_shell()
                 loop {
                     match move pump {
                         .Done => {
                             if r.is_post_route() { break }
-                            if r.check_quit_after_step() { clean = true; break }
+                            if r.check_quit_after_step() || st.want_quit { clean = true; break }
                             let qp = r.maybe_queue_quit()
                             if !(qp is .Done) {
                                 pump = move qp
@@ -1921,7 +2711,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                         }
                         .On { slot, msg } => {
                             let sink = r.begin_on_any(slot)
-                            handle_msg(mut st, move msg, job_tx, events, wake_r)
+                            handle_msg(mut st, move msg, job_tx, events, perm_denied, mut sink, wake_r, wake_w)
                             pump = r.end_on_any(slot, move sink)
                         }
                         .ShellChange { .. } => {
@@ -1930,7 +2720,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                     }
                 }
                 clean = true
-                if r.should_exit() { break }
+                if r.should_exit() || st.want_quit { break }
             }
 
             stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }

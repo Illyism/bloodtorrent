@@ -12,10 +12,28 @@ pub shareable extern service IpcBridge {
     fn wake_pipe_close(fd: i32) = "wake_pipe_close"
 }
 
-/// Main-thread-only macOS AppKit bridge (NSOpenPanel & NSPasteboard).
+/// Main-thread-only macOS AppKit / ServiceManagement bridge.
 pub extern service MacUiBridge {
     fn pick_media_file(mut out_buf: [u8]) -> u64 = "pick_media_file"
     fn read_clipboard_native(mut out_buf: [u8]) -> u64 = "read_clipboard_native"
+    fn open_local_network_settings() -> u64 = "open_local_network_settings"
+    fn file_drop_attach(title: [u8], wake_wfd: i32) -> u64 = "bt_file_drop_attach"
+    fn file_drop_detach() = "bt_file_drop_detach"
+    fn file_drop_is_hovering() -> u64 = "bt_file_drop_is_hovering"
+    fn file_drop_poll(mut out_buf: [u8]) -> u64 = "bt_file_drop_poll"
+    fn status_open(wake_wfd: i32) -> u64 = "bt_status_open"
+    fn status_set_mode(handle: u64, mode: u64) -> u64 = "bt_status_set_mode"
+    fn status_set_title(handle: u64, title: [u8]) -> u64 = "bt_status_set_title"
+    fn status_set_menu(handle: u64, spec: [u8]) -> u64 = "bt_status_set_menu"
+    fn status_poll(handle: u64) -> u64 = "bt_status_poll"
+    fn status_close(handle: u64) -> u64 = "bt_status_close"
+    fn activate_app() = "bt_activate_app"
+    fn reveal_path(path: [u8], select_file: u64) -> u64 = "bt_reveal_path"
+    fn trash_path(path: [u8]) -> u64 = "bt_trash_path"
+    fn login_item_status() -> u64 = "bt_login_item_status"
+    fn login_item_set(enable: u64, wake_wfd: i32) -> u64 = "bt_login_item_set"
+    fn reduce_motion() -> u64 = "bt_reduce_motion"
+    fn relaunch_bundle() -> u64 = "bt_relaunch_bundle"
 }
 
 pub fn open_wake_pipe() -> (i32, i32) needs { IpcBridge } {
@@ -225,11 +243,11 @@ pub fn call(sock_path: str, method: str, path: str, body: Option<str>) -> Option
 
 pub fn spawn_daemon(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let cands: Vec<str> = []
+    cands.push("/Applications/BloodTorrent.app/Contents/MacOS/bloodtorrent-cli")
     if !home.is_empty() {
         cands.push("$home/.local/bin/bloodtorrent")
         cands.push("$home/.local/bin/torr")
     }
-    cands.push("/Applications/BloodTorrent.app/Contents/MacOS/bloodtorrent-cli")
     cands.push("/usr/local/bin/bloodtorrent")
     cands.push("/opt/homebrew/bin/bloodtorrent")
 
@@ -292,4 +310,92 @@ pub fn pick_file() -> str needs { MacUiBridge } {
     if n == 0u64 { return "" }
     let raw: [u8] = buf
     slice_to_str(raw[0..n])
+}
+
+pub fn open_local_network_settings() -> bool needs { MacUiBridge } {
+    MacUiBridge.open_local_network_settings() == 1u64
+}
+
+pub fn attach_file_drop(title: str, wake_wfd: i32) -> bool needs { MacUiBridge } {
+    let raw: [u8] = title
+    MacUiBridge.file_drop_attach(raw, wake_wfd) == 1u64
+}
+
+pub fn detach_file_drop() needs { MacUiBridge } {
+    MacUiBridge.file_drop_detach()
+}
+
+pub fn file_drop_hovering() -> bool needs { MacUiBridge } {
+    MacUiBridge.file_drop_is_hovering() != 0u64
+}
+
+pub fn poll_dropped_item() -> str needs { MacUiBridge } {
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    for _ in 0u64..4096u64 { buf.push(0u8) }
+    let n = MacUiBridge.file_drop_poll(mut buf)
+    if n == 0u64 { return "" }
+    let raw: [u8] = buf
+    slice_to_str(raw[0..n])
+}
+
+pub fn status_open(wake_wfd: i32) -> u64 needs { MacUiBridge } {
+    MacUiBridge.status_open(wake_wfd)
+}
+
+pub fn status_set_mode(handle: u64, mode: u64) needs { MacUiBridge } {
+    if handle != 0u64 { let _ = MacUiBridge.status_set_mode(handle, mode) }
+}
+
+pub fn status_set_title(handle: u64, title: str) needs { MacUiBridge } {
+    if handle != 0u64 {
+        let raw: [u8] = title
+        let _ = MacUiBridge.status_set_title(handle, raw)
+    }
+}
+
+pub fn status_set_menu(handle: u64, spec: str) needs { MacUiBridge } {
+    if handle != 0u64 && !spec.is_empty() {
+        let raw: [u8] = spec
+        let _ = MacUiBridge.status_set_menu(handle, raw)
+    }
+}
+
+pub fn status_poll(handle: u64) -> u64 needs { MacUiBridge } {
+    if handle == 0u64 { 0u64 } else { MacUiBridge.status_poll(handle) }
+}
+
+pub fn status_close(handle: u64) needs { MacUiBridge } {
+    if handle != 0u64 { let _ = MacUiBridge.status_close(handle) }
+}
+
+pub fn activate_app() needs { MacUiBridge } {
+    MacUiBridge.activate_app()
+}
+
+pub fn reveal_in_finder(path: str, select_file: bool) -> bool needs { MacUiBridge } {
+    if path.is_empty() { return false }
+    let raw: [u8] = path
+    MacUiBridge.reveal_path(raw, if select_file { 1u64 } else { 0u64 }) == 1u64
+}
+
+pub fn trash_path(path: str) -> bool needs { MacUiBridge } {
+    if path.is_empty() { return false }
+    let raw: [u8] = path
+    MacUiBridge.trash_path(raw) == 1u64
+}
+
+pub fn login_item_status() -> u64 needs { MacUiBridge } {
+    MacUiBridge.login_item_status()
+}
+
+pub fn login_item_set(enable: bool, wake_wfd: i32) -> bool needs { MacUiBridge } {
+    MacUiBridge.login_item_set(if enable { 1u64 } else { 0u64 }, wake_wfd) == 1u64
+}
+
+pub fn reduce_motion() -> bool needs { MacUiBridge } {
+    MacUiBridge.reduce_motion() != 0u64
+}
+
+pub fn relaunch_bundle() -> bool needs { MacUiBridge } {
+    MacUiBridge.relaunch_bundle() == 1u64
 }
