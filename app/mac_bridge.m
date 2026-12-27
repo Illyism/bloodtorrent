@@ -682,7 +682,14 @@ uint64_t bt_reduce_motion(void) {
 uint64_t bt_relaunch_bundle(void) {
     @autoreleasepool {
         NSString *bp = [[NSBundle mainBundle] bundlePath];
-        if (!bp || ![bp hasPrefix:@"/"] || ![bp hasSuffix:@".app"]) return 0u;
+        if (!bp || ![bp hasPrefix:@"/"] || ![bp hasSuffix:@".app"]) {
+            NSString *fallback = @"/Applications/BloodTorrent.app";
+            if ([[NSFileManager defaultManager] fileExistsAtPath:fallback]) {
+                bp = fallback;
+            } else {
+                return 0u;
+            }
+        }
         const char *cpath = bp.fileSystemRepresentation;
         if (!cpath || strlen(cpath) < 6 || strlen(cpath) >= PATH_MAX) return 0u;
 

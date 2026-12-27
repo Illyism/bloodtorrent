@@ -124,7 +124,7 @@ pub enum WorkerJob {
     PlayFile { path: str, content_kind: str, target_ip: str, target_name: str, target_port: u64 }
     TogglePause { hash: str, paused: bool }
     RemoveTransfer { hash: str, delete_files: bool }
-    CastControl { action: str, val: f64 }
+    CastControl { action: str, val: f64, seek_seq: u64 }
     CastSubtitle { track_id: u64 }
     OpenPath { path: str }
     CheckPermissions { ip: str }
@@ -637,6 +637,7 @@ priv fn run_action_worker(
     home_dir: str,
     rx: std.sync.Receiver<WorkerJob>,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    seek_gen: std.sync.Shared<std.sync.Atomic<u64>>,
     wake_w: i32,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc, torr_app.ipc.IpcBridge } {
     loop {
@@ -655,13 +656,13 @@ priv fn run_action_worker(
                     dl_now = dl2
                     tr_now = move tr2
                 } else if is_daemon_binary_stale(sock_path) {
-                    // Auto-replace stale daemon after app update when idle OR when macOS nehelper revoked its old binary UUID
+                    // Auto-replace stale daemon ONLY when completely idle so restarting the app while playing
+                    // or downloading never interrupts playback or prompts to restart.
                     let cast_busy = match fetch_cast(sock_path) {
-                        .Some((cs, _)) => cs.active && cs.state == "PLAYING",
+                        .Some((cs, _)) => cs.active,
                         .None => false,
                     }
-                    let stale_denied = (fetch_local_net_denied(sock_path, "") ?? false)
-                    if (!cast_busy && tr_now.is_empty()) || stale_denied {
+                    if !cast_busy && tr_now.is_empty() {
                         let _ = restart_bundled_daemon(sock_path, home_dir)
                         let (on2, dl2, tr2, _) = fetch_fast(sock_path)
                         online_now = on2
@@ -679,8 +680,17 @@ priv fn run_action_worker(
                 }
                 let devs = fetch_tvs(sock_path)
                 let probe_ip = if devs.is_empty() { "" } else { devs[0].ip.clone() }
+                let any_casting_tv = false
+                for di in 0u64..devs.len() {
+                    if devs[di].status.starts_with("Casting:") || devs[di].status == "Default Media Receiver" {
+                        any_casting_tv = true
+                        break
+                    }
+                }
                 emit_event(events, wake_w, WorkerEvent.TvsSync { devices: move devs, notify: false })
-                if !cast_active_now {
+                if cast_active_now || any_casting_tv {
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: false, force: true })
+                } else {
                     if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
                         if denied {
                             // Confirm once more before raising banner (prevents transient wake/Wi-Fi flicker)
@@ -697,8 +707,15 @@ priv fn run_action_worker(
                 let devs = fetch_tvs(sock_path)
                 let probe_ip = if devs.is_empty() { "" } else { devs[0].ip.clone() }
                 emit_event(events, wake_w, WorkerEvent.TvsSync { devices: move devs, notify })
-                if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
-                    if denied && is_daemon_binary_stale(sock_path) {
+                let cast_busy = match fetch_cast(sock_path) {
+                    .Some((cs, _)) => cs.active,
+                    .None => false,
+                }
+                if cast_busy {
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: false, force: true })
+                } else if fetch_local_net_denied(sock_path, probe_ip) is .Some(denied) {
+                    let (_, _, tr_now, _) = fetch_fast(sock_path)
+                    if denied && is_daemon_binary_stale(sock_path) && tr_now.is_empty() {
                         let _ = restart_bundled_daemon(sock_path, home_dir)
                         let d2 = fetch_local_net_denied(sock_path, probe_ip) ?? false
                         emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: d2, force: !d2 })
@@ -782,7 +799,12 @@ priv fn run_action_worker(
                 emit_event(events, wake_w, WorkerEvent.LibrarySync { download_dir: move dd, items: move lib })
                 emit_event(events, wake_w, WorkerEvent.ActionDone { msg: if delete_files { "Moved files to Trash" } else { "Removed from downloads" }, is_err: false })
             },
-            .CastControl { action, val } => {
+            .CastControl { action, val, seek_seq } => {
+                // Skip stale queued seeks immediately when the user clicked a newer position on the scrubber
+                if action == "seek" && seek_seq > 0u64 {
+                    let cur_seq = seek_gen.with { a => a.load(std.sync.Ordering.Acquire) }
+                    if seek_seq < cur_seq { continue }
+                }
                 let p = std.bytes.Bytes.with_capacity(128u64)
                 p.push_str("{\"action\":")
                 torr_app.ipc.push_json_str(mut p, action)
@@ -793,6 +815,10 @@ priv fn run_action_worker(
                 p.push_byte('}')
                 match torr_app.ipc.call(sock_path, "POST", "/api/v1/cast/control", .Some(std.bytes.Bytes.into_str_lossy(move p))) {
                     .Some((code, body)) => {
+                        if action == "seek" && seek_seq > 0u64 {
+                            let cur_seq = seek_gen.with { a => a.load(std.sync.Ordering.Acquire) }
+                            if seek_seq < cur_seq { continue }
+                        }
                         if code == 200u16 {
                             let snap = parse_cast_snap(body)
                             emit_event(events, wake_w, WorkerEvent.CastSync { snap: move snap, from_action: true })
@@ -818,8 +844,15 @@ priv fn run_action_worker(
                 torr_app.ipc.open_path(path)
             },
             .CheckPermissions { ip } => {
-                if fetch_local_net_denied(sock_path, ip) is .Some(denied) {
-                    if denied && is_daemon_binary_stale(sock_path) {
+                let cast_busy = match fetch_cast(sock_path) {
+                    .Some((cs, _)) => cs.active,
+                    .None => false,
+                }
+                if cast_busy {
+                    emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: false, force: true })
+                } else if fetch_local_net_denied(sock_path, ip) is .Some(denied) {
+                    let (_, _, tr_now, _) = fetch_fast(sock_path)
+                    if denied && is_daemon_binary_stale(sock_path) && tr_now.is_empty() {
                         let _ = restart_bundled_daemon(sock_path, home_dir)
                         let d2 = fetch_local_net_denied(sock_path, ip) ?? false
                         emit_event(events, wake_w, WorkerEvent.PermissionsSync { local_net_denied: d2, force: !d2 })
@@ -1038,6 +1071,9 @@ priv fn apply_worker_events(
                 st.transfers = move transfers
             },
             .CastSync { snap, from_action } => {
+                if from_action && st.busy_action == "Seeking..." {
+                    st.busy_action = ""
+                }
                 // Avoid stale background polls overwriting fresh optimistic UI clicks/scrubs
                 if !from_action && now_ns < st.cast_optimistic_until_ns {
                     if snap.duration > 0.0 { st.cast_duration = snap.duration }
@@ -1169,7 +1205,7 @@ priv fn apply_worker_events(
                 st.devices = move devices
             },
             .PermissionsSync { local_net_denied, force } => {
-                if local_net_denied {
+                if local_net_denied && !st.cast_active {
                     st.perm_deny_streak += 1u64
                     if force {
                         st.perm_dismissed = false
@@ -1209,6 +1245,34 @@ priv fn apply_worker_events(
     }
 }
 
+priv fn is_our_cast_target(st: AppState) -> bool {
+    if st.cast_active && (st.cast_device == st.target_name || (!st.cast_device_ip.is_empty() && st.cast_device_ip == st.target_ip)) {
+        return true
+    }
+    st.target_status.starts_with("Casting:") || st.target_status == "Default Media Receiver"
+}
+
+priv fn dispatch_cast_seek(
+    mut st: AppState,
+    tx: std.sync.Sink<WorkerJob>,
+    seek_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    target: f64,
+) {
+    let clamped = if target < 0.0 {
+        0.0
+    } else if st.cast_duration > 1.0 && target > st.cast_duration - 1.0 {
+        st.cast_duration - 1.0
+    } else {
+        target
+    }
+    let seq = seek_gen.with { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
+    st.cast_time = clamped
+    st.pending_seek_secs = .None
+    st.busy_action = "Seeking..."
+    st.cast_optimistic_until_ns = std.perf.now_ns() + 25_000_000_000u64
+    dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: clamped, seek_seq: seq })
+}
+
 priv fn start_playback_request(
     mut st: AppState,
     tx: std.sync.Sink<WorkerJob>,
@@ -1217,7 +1281,7 @@ priv fn start_playback_request(
     content_kind: str,
 ) {
     let want_cast = !st.target_ip.is_empty() && is_castable_kind(content_kind)
-    let already_our_cast = st.cast_active && st.cast_device == st.target_name
+    let already_our_cast = is_our_cast_target(st)
     if want_cast && st.target_busy && !st.allow_busy_tv && !already_our_cast {
         set_toast(mut st, "${st.target_name} is in use. Click 'Play anyway' in the TV menu.", true)
         st.show_output_menu = true
@@ -1259,7 +1323,7 @@ priv fn launch_source_async(mut st: AppState, tx: std.sync.Sink<WorkerJob>, raw_
         return
     }
     let is_tv = !st.target_ip.is_empty()
-    let already_our_cast = st.cast_active && st.cast_device == st.target_name
+    let already_our_cast = is_our_cast_target(st)
     if is_tv && st.target_busy && !st.allow_busy_tv && !already_our_cast {
         set_toast(mut st, "${st.target_name} is in use. Click 'Play anyway' in the TV menu.", true)
         st.show_output_menu = true
@@ -1588,13 +1652,13 @@ priv fn exec_cmdk_entry(
             let is_paused = st.cast_state == "PAUSED"
             st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-            dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0 })
+            dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0, seek_seq: 0u64 })
         } else if entry.arg1 == "cast_stop" && st.cast_active {
             st.cast_active = false
             st.cast_state = "IDLE"
             st.pending_seek_secs = .None
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-            dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0 })
+            dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0, seek_seq: 0u64 })
         } else if entry.arg1 == "open_perm" {
             st.perm_opened_settings = true
             let _ = torr_app.ipc.open_local_network_settings()
@@ -1620,6 +1684,7 @@ priv fn exec_cmdk_entry(
 priv fn drain_native_events(
     mut st: AppState,
     tx: std.sync.Sink<WorkerJob>,
+    seek_gen: std.sync.Shared<std.sync.Atomic<u64>>,
     wake_w: i32,
 ) needs { std.sys.Env, torr_app.ipc.MacUiBridge } {
     st.drop_hovering = torr_app.ipc.file_drop_hovering()
@@ -1663,21 +1728,16 @@ priv fn drain_native_events(
             let is_paused = st.cast_state == "PAUSED"
             st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-            dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0 })
+            dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0, seek_seq: 0u64 })
         } else if cmd == 11u64 && st.cast_active {
             st.cast_active = false
             st.cast_state = "IDLE"
             st.pending_seek_secs = .None
             st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-            dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0 })
+            dispatch_job(tx, WorkerJob.CastControl { action: "stop", val: 0.0, seek_seq: 0u64 })
         } else if (cmd == 12u64 || cmd == 13u64) && st.cast_active {
             let delta = if cmd == 12u64 { -30.0 } else { 30.0 }
-            let next = st.cast_time + delta
-            let clamped = if next < 0.0 { 0.0 } else if st.cast_duration > 0.0 && next > st.cast_duration { st.cast_duration } else { next }
-            st.cast_time = clamped
-            st.pending_seek_secs = .None
-            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-            dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: clamped })
+            dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time + delta)
         } else if cmd == 20u64 && st.login_status != 3u64 {
             let want = st.login_status != 1u64
             if torr_app.ipc.login_item_set(want, wake_w) {
@@ -1717,6 +1777,7 @@ priv fn handle_msg(
     thumb_tx: std.sync.Sink<u64>,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
     perm_denied: std.sync.Shared<std.sync.Atomic<bool>>,
+    seek_gen: std.sync.Shared<std.sync.Atomic<u64>>,
     mut cmds: ui.Cmds<Msg>,
     wake_r: i32,
     wake_w: i32,
@@ -1725,7 +1786,7 @@ priv fn handle_msg(
         .WorkerReady => {
             torr_app.ipc.drain_wake(wake_r)
             apply_worker_events(mut st, events, perm_denied)
-            drain_native_events(mut st, tx, wake_w)
+            drain_native_events(mut st, tx, seek_gen, wake_w)
         },
         .UiTick => {
             st.reduce_motion = torr_app.ipc.reduce_motion()
@@ -1734,7 +1795,7 @@ priv fn handle_msg(
                 if st.toast_ticks == 0u64 { st.toast_msg = "" }
             }
             // Smooth local 1Hz Cast playback clock between background TV polls
-            if st.cast_active && st.cast_state == "PLAYING" && !st.scrub_dragging && st.pending_seek_secs.is_none() {
+            if st.cast_active && st.cast_state == "PLAYING" && !st.scrub_dragging && st.pending_seek_secs.is_none() && st.busy_action != "Seeking..." {
                 st.cast_time += 1.0
                 if st.cast_duration > 0.0 && st.cast_time > st.cast_duration {
                     st.cast_time = st.cast_duration
@@ -1746,9 +1807,7 @@ priv fn handle_msg(
                 if st.seek_settle_ticks > 0u64 {
                     st.seek_settle_ticks -= 1u64
                 } else {
-                    st.pending_seek_secs = .None
-                    st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-                    dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: target_s })
+                    dispatch_cast_seek(mut st, tx, seek_gen, target_s)
                 }
             }
         },
@@ -1885,18 +1944,19 @@ priv fn handle_msg(
             let _ = torr_app.ipc.reveal_in_finder(dir, false)
         },
         .CastControl { action, val } => {
-            st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-            if action == "pause" { st.cast_state = "PAUSED" }
-            else if action == "resume" { st.cast_state = "PLAYING" }
-            else if action == "seek" {
-                st.cast_time = if val < 0.0 { 0.0 } else { val }
-                st.pending_seek_secs = .None
-            } else if action == "stop" {
-                st.cast_active = false
-                st.cast_state = "IDLE"
-                st.pending_seek_secs = .None
+            if action == "seek" {
+                dispatch_cast_seek(mut st, tx, seek_gen, val)
+            } else {
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
+                if action == "pause" { st.cast_state = "PAUSED" }
+                else if action == "resume" { st.cast_state = "PLAYING" }
+                else if action == "stop" {
+                    st.cast_active = false
+                    st.cast_state = "IDLE"
+                    st.pending_seek_secs = .None
+                }
+                dispatch_job(tx, WorkerJob.CastControl { action: move action, val, seek_seq: 0u64 })
             }
-            dispatch_job(tx, WorkerJob.CastControl { action: move action, val })
         },
         .CastScrub { secs } => {
             let clamped = if secs < 0.0 { 0.0 } else { secs.to_f64() }
@@ -1915,7 +1975,7 @@ priv fn handle_msg(
             st.scrub_track_w = track_w
             if st.scrub_dragging {
                 st.cast_time = secs
-                st.cast_optimistic_until_ns = std.perf.now_ns() + 4_000_000_000u64
+                st.cast_optimistic_until_ns = std.perf.now_ns() + 6_000_000_000u64
             }
             request_thumb_for(mut st, secs, thumb_req, thumb_tx)
         },
@@ -1935,19 +1995,14 @@ priv fn handle_msg(
             st.scrub_track_w = track_w
             st.cast_time = secs
             st.pending_seek_secs = .None
-            st.cast_optimistic_until_ns = std.perf.now_ns() + 6_000_000_000u64
+            st.cast_optimistic_until_ns = std.perf.now_ns() + 8_000_000_000u64
             request_thumb_for(mut st, secs, thumb_req, thumb_tx)
         },
         .ScrubUp { secs, ratio } => {
-            if st.scrub_dragging {
-                st.scrub_dragging = false
-                st.scrub_hover_secs = secs
-                st.scrub_hover_ratio = ratio
-                st.cast_time = secs
-                st.pending_seek_secs = .None
-                st.cast_optimistic_until_ns = std.perf.now_ns() + 5_000_000_000u64
-                dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: secs })
-            }
+            st.scrub_dragging = false
+            st.scrub_hover_secs = secs
+            st.scrub_hover_ratio = ratio
+            dispatch_cast_seek(mut st, tx, seek_gen, secs)
         },
         .ScrubCancel => {
             if st.scrub_dragging {
@@ -1961,17 +2016,12 @@ priv fn handle_msg(
                 let is_paused = st.cast_state == "PAUSED"
                 st.cast_state = if is_paused { "PLAYING" } else { "PAUSED" }
                 st.cast_optimistic_until_ns = std.perf.now_ns() + 2_500_000_000u64
-                dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0 })
+                dispatch_job(tx, WorkerJob.CastControl { action: if is_paused { "resume" } else { "pause" }, val: 0.0, seek_seq: 0u64 })
             }
         },
         .CastSeekDelta { delta } => {
             if st.cast_active {
-                let next = st.cast_time + delta
-                let clamped = if next < 0.0 { 0.0 } else if st.cast_duration > 0.0 && next > st.cast_duration { st.cast_duration } else { next }
-                st.cast_time = clamped
-                st.pending_seek_secs = .None
-                st.cast_optimistic_until_ns = std.perf.now_ns() + 4_000_000_000u64
-                dispatch_job(tx, WorkerJob.CastControl { action: "seek", val: clamped })
+                dispatch_cast_seek(mut st, tx, seek_gen, st.cast_time + delta)
             }
         },
         .CastSubtitleToggle => {
@@ -2531,7 +2581,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 }
                             })
 
-                            if is_tv && st.target_busy && !(st.cast_active && st.cast_device == st.target_name) {
+                            if is_tv && st.target_busy && !is_our_cast_target(st) {
                                 v.row("busy-note", ui.Box { style: st_warn_bar, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }, { mut v =>
                                     let desc = if st.target_status.is_empty() { "${st.target_name} is currently in use." } else { "${st.target_name}: ${st.target_status}" }
                                     v.text("bn-t", desc, st_amber_txt)
@@ -2760,7 +2810,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
 
                         v.row("rem-scrub-row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }, { mut v =>
                             v.text("rem-t0", torr_app.ipc.fmt_clock(disp_time), st_mono_time)
-                            v.stack("rem-scrub", ui.Box { w: .Fixed { pt: scrub_w }, h: .Fixed { pt: 24.0 } }, { mut v =>
+                            v.stack("rem-scrub", ui.Box { w: .Fixed { pt: scrub_w }, h: .Fixed { pt: 28.0 } }, { mut v =>
                                 // Visual timeline layers (non-interactive; hit box below captures hover + drag + keys)
                                 v.stack("scrub-vis", ui.Box { w: .Fill, h: .Fill }, { mut v =>
                                     v.decorative()
@@ -2817,7 +2867,8 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                     })
                                 })
                                 // Unified hit / pointer / drag / keyboard layer
-                                v.rect("scrub-hit", ui.Box { w: .Fill, h: .Fill })
+                                let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                                v.rect("scrub-hit", ui.Box { w: .Fill, h: .Fill, style: hit_st })
                                 v.on_input({ move ev =>
                                     let span = if ev.rect.w > 14.0 { ev.rect.w - 14.0 } else { 1.0 }
                                     let r = ui.clamp01((ev.x - 7.0) / span)
@@ -2861,7 +2912,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             draw_icon(mut v, "rem-ic", "tv.fill", 15.0, c_crimson_hi())
                             v.col("rem-info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
                                 v.text("rem-t", st.cast_title, st_label)
-                                let state_lbl = if st.cast_state == "PAUSED" { "Paused" } else if st.cast_state == "PREPARING" { "Connecting" } else if st.cast_state == "BUFFERING" { "Buffering" } else if st.cast_state == "PLAYING" { "Playing" } else { st.cast_state }
+                                let state_lbl = if st.busy_action == "Seeking..." { "Seeking..." } else if st.cast_state == "PAUSED" { "Paused" } else if st.cast_state == "PREPARING" { "Connecting" } else if st.cast_state == "BUFFERING" { "Buffering" } else if st.cast_state == "PLAYING" { "Playing" } else { st.cast_state }
                                 let sub_line = if st.cast_state == "PREPARING" {
                                     "${st.cast_device} · Connecting..."
                                 } else if st.cast_state == "BUFFERING" && st.cast_time < 1.0 {
@@ -2954,7 +3005,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                             for i in 0u64..st.devices.len() {
                                 let d = st.devices[i]
                                 let sel = d.ip == st.target_ip
-                                let is_our_tv = st.cast_active && d.ip == st.cast_device_ip
+                                let is_our_tv = (st.cast_active && d.ip == st.cast_device_ip) || d.status.starts_with("Casting:") || d.status == "Default Media Receiver"
                                 let sub_lbl = if is_our_tv {
                                     if st.cast_state == "PAUSED" { "Paused here" } else if st.cast_state == "PREPARING" { "Connecting..." } else { "Playing here" }
                                 } else if d.busy {
@@ -2980,7 +3031,7 @@ priv fn draw_app(st: AppState, mut v: ui.View<Msg>) {
                                 v.on_click(Msg.SelectTv { ip: d.ip.clone(), name: d.name.clone(), port: d.port, busy: d.busy, status: d.status.clone() })
                             }
 
-                            if is_tv && st.target_busy && !(st.cast_active && st.cast_device == st.target_name) {
+                            if is_tv && st.target_busy && !is_our_cast_target(st) {
                                 v.row("tp-busy", ui.Box { style: st_warn_bar, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }, { mut v =>
                                     v.text("tp-bt", "${st.target_name} is busy", st_amber_txt)
                                     v.button_styled("tp-bb", if st.allow_busy_tv { "Will switch" } else { "Play anyway" }, st_sm_btn, Msg.ToggleAllowBusy)
@@ -3213,6 +3264,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
     defer std.sync.Shared.release_atomic(move stop_flag)
     let perm_denied = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move perm_denied)
+    let seek_gen = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move seek_gen)
 
     let job_ch = std.sync.Channel.unbounded<WorkerJob>()
     defer std.sync.Channel.release(move job_ch)
@@ -3317,9 +3370,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                 let h = home.clone()
                 let rx = job_rx.share()
                 let ev = events.share()
+                let sg = seek_gen.share()
                 defer std.sync.Receiver.release(move rx)
                 defer std.sync.Shared.release_mutex(move ev)
-                run_action_worker(s, h, rx, ev, wake_w)
+                defer std.sync.Shared.release_atomic(move sg)
+                run_action_worker(s, h, rx, ev, sg, wake_w)
             }
             let poller_t = fork {
                 let s = sock.clone()
@@ -3413,7 +3468,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
                         }
                         .On { slot, msg } => {
                             let sink = r.begin_on_any(slot)
-                            handle_msg(mut st, move msg, job_tx, thumb_req, thumb_tx, events, perm_denied, mut sink, wake_r, wake_w)
+                            handle_msg(mut st, move msg, job_tx, thumb_req, thumb_tx, events, perm_denied, seek_gen, mut sink, wake_r, wake_w)
                             pump = r.end_on_any(slot, move sink)
                         }
                         .ShellChange { .. } => {

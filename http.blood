@@ -1633,17 +1633,31 @@ pub fn dispatch_http(
                 let stopped_externally = false
                 match ms_opt {
                     .Some(ms) => {
+                        let prev_state = sess.state.clone()
+                        let prev_sub = sess.active_subtitle
                         sess.state = ms.player_state
+                        if ms.has_live_range {
+                            sess.hls_live_seekable_end = ms.live_seekable_end
+                        }
                         let real_time = sess.hls_base_secs + ms.current_time
-                        if ms.current_time > 0.0 || sess.current_time <= 0.0 {
+                        if ms.current_time > 2.0 || sess.current_time <= 2.0 {
                             sess.current_time = real_time
                         }
                         if ms.duration > sess.duration || (sess.duration <= 0.0 && ms.duration > 0.0) {
                             sess.duration = ms.duration
                         }
                         sess.active_subtitle = ms.active_subtitle
-                        if real_time > 5.0 {
-                            torr.cast.save_resume_pos_pair(ddir, sess.source_key, sess.torrent_file_path, real_time)
+                        if sess.current_time > 5.0 && (sess.state == "PLAYING" || sess.state == "PAUSED") {
+                            torr.cast.save_resume_pos_pair(ddir, sess.source_key, sess.torrent_file_path, sess.current_time)
+                            let dt = if sess.current_time >= sess.last_persist_time {
+                                sess.current_time - sess.last_persist_time
+                            } else {
+                                sess.last_persist_time - sess.current_time
+                            }
+                            if dt >= 3.0 || sess.state != prev_state || sess.active_subtitle != prev_sub {
+                                sess.last_persist_time = sess.current_time
+                                torr.cast.save_cast_session(ddir, sess, true)
+                            }
                         }
                     },
                     .None => {
@@ -1673,17 +1687,35 @@ pub fn dispatch_http(
                         st.current_time = sess.current_time
                         st.duration = sess.duration
                         st.hls_end_secs = sess.hls_end_secs
+                        st.hls_live_seekable_end = sess.hls_live_seekable_end
+                        st.last_persist_time = sess.last_persist_time
                         st.active_subtitle = sess.active_subtitle
                         sess = st.clone()
                         Option<torr.cast.CastSession>.None
                     }
                 })
                 if cleanup_sess is .Some(old) {
+                    torr.cast.clear_cast_session(ddir)
                     torr.cast.cleanup_session_media(old)
                 }
             }
         }
         return send_json(fd, 200u16, sess.to_json())
+    }
+    if m == "GET" && p == "/api/v1/cast/last" {
+        let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
+        return match torr.cast.load_cast_session(ddir) {
+            .Some(saved) => send_json(fd, 200u16, "{\"available\":true,\"session\":${saved.to_json()}}"),
+            .None => send_json(fd, 200u16, "{\"available\":false}"),
+        }
+    }
+    if m == "POST" && p == "/api/v1/cast/resume" {
+        let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
+        let .Some(saved) = torr.cast.load_cast_session(ddir) else {
+            return send_error_json(fd, 404u16, "not_found", "no saved Cast session to resume")
+        }
+        let body_s = build_resume_cast_body(saved)
+        return handle_cast_play(fd, body_s, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
     }
     if m == "POST" && p == "/api/v1/cast/play" {
         return handle_cast_play(fd, req.body, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
@@ -1836,6 +1868,7 @@ pub fn exec_cast_play(
         .None => .None,
     }
     let explicit_start = json_f64_field(body, "start_secs")
+    let want_paused = json_bool_opt(body, "paused") ?? false
 
     let title = ""
     let source_kind = ""
@@ -2095,6 +2128,8 @@ pub fn exec_cast_play(
         transcode_h264: false,
         hls_base_secs: prep.hls_base_secs,
         hls_end_secs: prep.hls_end_secs,
+        hls_live_seekable_end: 0.0,
+        last_persist_time: start_secs,
         ffmpeg_pid: prep.ffmpeg_pid,
         hls_cleanup_dir: move prep.hls_cleanup_dir,
         subs_cleanup_dir: move prep.subs_cleanup_dir,
@@ -2127,7 +2162,10 @@ pub fn exec_cast_play(
     match torr.cast.cast_load_media(dev.ip, dev.port, media_url, content_type, hls_format, title, load_start_secs, sub_base_url, prep.subtitles, sub_req) {
         .Ok((ri, ms)) => {
             sess.state = ms.player_state
-            if ms.current_time > 0.0 || start_secs <= 0.0 {
+            if ms.has_live_range {
+                sess.hls_live_seekable_end = ms.live_seekable_end
+            }
+            if ms.current_time > 2.0 || start_secs <= 2.0 {
                 sess.current_time = sess.hls_base_secs + ms.current_time
             }
             if ms.duration > sess.duration || (sess.duration <= 0.0 && ms.duration > 0.0) {
@@ -2136,6 +2174,15 @@ pub fn exec_cast_play(
             sess.volume = ri.volume
             sess.muted = ri.muted
             sess.active_subtitle = ms.active_subtitle
+            if want_paused {
+                let _ = torr.cast.cast_remote_control(dev.ip, dev.port, "pause", .None, .None)
+                sess.state = "PAUSED"
+            }
+            sess.last_persist_time = sess.current_time
+            if sess.current_time > 5.0 {
+                torr.cast.save_resume_pos_pair(ddir, sess.source_key, sess.torrent_file_path, sess.current_time)
+            }
+            torr.cast.save_cast_session(ddir, sess, true)
             std.sync.Shared.with_mutex(cast_state, { mut st =>
                 if st.token == token {
                     let keep_port = st.cast_port
@@ -2208,7 +2255,10 @@ pub fn exec_cast_play(
                                 match torr.cast.cast_load_media(dev.ip, dev.port, fb_media_url, "application/x-mpegurl", "TS", title, fb_rel, fb_sub_base, prep.subtitles, sub_req) {
                                     .Ok((ri2, ms2)) => {
                                         sess.state = ms2.player_state
-                                        if ms2.current_time > 0.0 || start_secs <= 0.0 {
+                                        if ms2.has_live_range {
+                                            sess.hls_live_seekable_end = ms2.live_seekable_end
+                                        }
+                                        if ms2.current_time > 2.0 || start_secs <= 2.0 {
                                             sess.current_time = sess.hls_base_secs + ms2.current_time
                                         }
                                         if ms2.duration > sess.duration || (sess.duration <= 0.0 && ms2.duration > 0.0) {
@@ -2217,6 +2267,15 @@ pub fn exec_cast_play(
                                         sess.volume = ri2.volume
                                         sess.muted = ri2.muted
                                         sess.active_subtitle = ms2.active_subtitle
+                                        if want_paused {
+                                            let _ = torr.cast.cast_remote_control(dev.ip, dev.port, "pause", .None, .None)
+                                            sess.state = "PAUSED"
+                                        }
+                                        sess.last_persist_time = sess.current_time
+                                        if sess.current_time > 5.0 {
+                                            torr.cast.save_resume_pos_pair(ddir, sess.source_key, sess.torrent_file_path, sess.current_time)
+                                        }
+                                        torr.cast.save_cast_session(ddir, sess, true)
                                         std.sync.Shared.with_mutex(cast_state, { mut st =>
                                             if st.token == fb_tok {
                                                 let keep_port = st.cast_port
@@ -2308,6 +2367,7 @@ priv fn exec_cast_rebase_seek(
     }
     let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
     let old_tok = sess.token.clone()
+    let old_state = if sess.state == "PAUSED" { "PAUSED" } else { "PLAYING" }
     let new_tok = torr.cast.make_session_token()
 
     // Atomically reserve the new rebase token and mark state="PREPARING" so status polls do not interfere
@@ -2323,51 +2383,83 @@ priv fn exec_cast_rebase_seek(
         }
     })
     if !claimed || cast_port == 0u16 {
-        return .Err("Cast session changed during seek")
+        let cur_j = std.sync.Shared.with_mutex(cast_state, { mut st => st.to_json() })
+        return .Ok(cur_j)
     }
 
-    // For a live downloading torrent, immediately prioritize the piece window near target_secs!
+    // For a live downloading torrent, check if pieces around target_secs are already on disk;
+    // if not, prioritize them immediately and wait briefly while cancelling cleanly if a newer click supersedes us!
+    let already_have = sess.is_finished_src
     if !sess.is_finished_src && !sess.torrent_ih_hex.is_empty() && sess.duration > 1.0 && sess.torrent_file_size > 0u64 {
-        let urg_opt: Option<(torr.sys.InfoHash, u64, u32, u32)> = std.sync.Shared.with_mutex(handle.shared, { mut st =>
+        let urg_opt: Option<(torr.sys.InfoHash, u64, u32, u32, bool)> = std.sync.Shared.with_mutex(handle.shared, { mut st =>
             match lookup_torrent(st.snapshot, sess.torrent_ih_hex) {
                 .Some(idx) => {
                     let t = st.snapshot.torrents[idx]
-                    if !t.finished && t.piece_length > 0u32 && sess.torrent_file_idx < t.files.len() {
+                    if t.finished {
+                        Option<(torr.sys.InfoHash, u64, u32, u32, bool)>.Some((t.info_hash, sess.torrent_file_idx, 0u32, 0u32, true))
+                    } else if t.piece_length > 0u32 && sess.torrent_file_idx < t.files.len() {
                         let f = t.files[sess.torrent_file_idx]
                         let pl = t.piece_length.to_u64()
                         let f_last = if f.size > 0u64 { ((f.offset + f.size - 1u64) / pl).to_u32() } else { 0u32 }
-                        let ratio = if target_secs / sess.duration > 0.99 { 0.99 } else if target_secs < 0.0 { 0.0 } else { target_secs / sess.duration }
+                        let raw_r = target_secs / sess.duration
+                        let ratio = if raw_r > 0.99 { 0.99 } else if raw_r < 0.0 { 0.0 } else { raw_r }
                         let est_off = (ratio * f.size.to_f64()).to_u64()
                         let p0 = ((f.offset + est_off) / pl).to_u32()
                         let p1 = if p0 + 3u32 <= f_last { p0 + 3u32 } else { f_last }
-                        Option<(torr.sys.InfoHash, u64, u32, u32)>.Some((t.info_hash, f.index, p0, p1))
+                        let p_next = if p0 + 1u32 <= f_last { p0 + 1u32 } else { p0 }
+                        let have_p0 = p0.to_u64() < t.have_pieces.len() && t.have_pieces[p0.to_u64()]
+                        let have_p1 = p_next.to_u64() < t.have_pieces.len() && t.have_pieces[p_next.to_u64()]
+                        Option<(torr.sys.InfoHash, u64, u32, u32, bool)>.Some((t.info_hash, f.index, p0, p1, have_p0 && have_p1))
                     } else {
-                        Option<(torr.sys.InfoHash, u64, u32, u32)>.None
+                        Option<(torr.sys.InfoHash, u64, u32, u32, bool)>.None
                     }
                 },
-                .None => Option<(torr.sys.InfoHash, u64, u32, u32)>.None,
+                .None => Option<(torr.sys.InfoHash, u64, u32, u32, bool)>.None,
             }
         })
-        if urg_opt is .Some((ih, fidx, p0, p1)) {
-            handle.send_cmd(torr.engine.EngineCmd.StreamUrgent {
-                info_hash: ih,
-                file_index: fidx,
-                urgent_start: p0,
-                urgent_end: p1,
-                cursor_piece: p0,
-            })
+        if urg_opt is .Some((ih, fidx, p0, p1, have_now)) {
+            already_have = have_now
+            if !have_now {
+                handle.send_cmd(torr.engine.EngineCmd.StreamUrgent {
+                    info_hash: ih,
+                    file_index: fidx,
+                    urgent_start: p0,
+                    urgent_end: p1,
+                    cursor_piece: p0,
+                })
+                // Wait up to 20s in 250ms slices so a newer scrubber click aborts immediately without stalling!
+                for _ in 0u64..80u64 {
+                    let still_mine = std.sync.Shared.with_mutex(cast_state, { mut st => st.token == new_tok })
+                    if !still_mine {
+                        let cur_j = std.sync.Shared.with_mutex(cast_state, { mut st => st.to_json() })
+                        return .Ok(cur_j)
+                    }
+                    if handle.wait_for_piece(ih, p0, 250u64) {
+                        break
+                    }
+                }
+            }
         }
+    }
+
+    let still_mine_pre = std.sync.Shared.with_mutex(cast_state, { mut st => st.token == new_tok })
+    if !still_mine_pre {
+        let cur_j = std.sync.Shared.with_mutex(cast_state, { mut st => st.to_json() })
+        return .Ok(cur_j)
     }
 
     let hls_root = std.path.join(std.path.join(ddir, torr.catalog.STATE_DIR), "cast-hls")
     let new_hls_dir = std.path.join(hls_root, new_tok)
     let _ = try { std.sys.Fs.make_dir_all(new_hls_dir)?; true } catch { _ => false }
 
-    // Kill old ffmpeg first on live torrents so it stops competing for piece reads, or right after spawning on finished files
+    // Keep old ffmpeg alive until new segments buffer whenever pieces are already on disk,
+    // so a failed seek leaves existing playback completely intact!
     let old_pid = sess.ffmpeg_pid
     let old_hls_dir = sess.hls_cleanup_dir.clone()
-    if !sess.is_finished_src && old_pid > 1i32 {
+    let killed_old = false
+    if !already_have && old_pid > 1i32 {
         torr.sys.OsExt.cast_kill_pgroup(old_pid)
+        killed_old = true
     }
 
     let (new_pid, new_base, new_end) = match torr.cast.spawn_hls_stream(
@@ -2386,10 +2478,14 @@ priv fn exec_cast_rebase_seek(
         .Ok(r) => r,
         .Err(e) => {
             let _ = try { std.sys.Fs.remove_tree(new_hls_dir)?; true } catch { _ => false }
-            // Restore previous token state if still ours so playback status recovers cleanly
+            // Restore previous token & state cleanly if we still own the slot so playback recovers!
             std.sync.Shared.with_mutex(cast_state, { mut st =>
                 if st.token == new_tok {
-                    st.state = "PLAYING"
+                    if !killed_old {
+                        st.token = old_tok.clone()
+                    }
+                    st.state = old_state.clone()
+                    st.current_time = sess.current_time
                 }
             })
             return .Err(e)
@@ -2404,6 +2500,7 @@ priv fn exec_cast_rebase_seek(
     next.hls_cleanup_dir = new_hls_dir.clone()
     next.hls_base_secs = new_base
     next.hls_end_secs = new_end
+    next.hls_live_seekable_end = 0.0
     next.ffmpeg_pid = new_pid
     next.last_error = .None
 
@@ -2419,9 +2516,10 @@ priv fn exec_cast_rebase_seek(
     })
     if !published {
         torr.cast.cleanup_hls_only(new_pid, new_hls_dir)
-        return .Err("superseded by a newer seek")
+        let cur_j = std.sync.Shared.with_mutex(cast_state, { mut st => st.to_json() })
+        return .Ok(cur_j)
     }
-    torr.cast.cleanup_hls_only(old_pid, old_hls_dir)
+    torr.cast.cleanup_hls_only(if killed_old { 0i32 } else { old_pid }, old_hls_dir)
 
     let lan_ip = torr.sys.local_ipv4_for(next.device_ip) ?? "127.0.0.1"
     let sub_base_url = "http://$lan_ip:$cast_port/cast/$new_tok"
@@ -2443,16 +2541,21 @@ priv fn exec_cast_rebase_seek(
     ) {
         .Ok((ri, ms)) => {
             next.state = ms.player_state
-            next.current_time = if ms.current_time > 0.0 { new_base + ms.current_time } else { target_secs }
+            if ms.has_live_range {
+                next.hls_live_seekable_end = ms.live_seekable_end
+            }
+            next.current_time = if ms.current_time > 2.0 || target_secs <= 2.0 { new_base + ms.current_time } else { target_secs }
             if ms.duration > next.duration || (next.duration <= 0.0 && ms.duration > 0.0) {
                 next.duration = ms.duration
             }
             next.volume = ri.volume
             next.muted = ri.muted
             next.active_subtitle = ms.active_subtitle
+            next.last_persist_time = next.current_time
             if next.current_time > 5.0 {
                 torr.cast.save_resume_pos_pair(ddir, next.source_key, next.torrent_file_path, next.current_time)
             }
+            torr.cast.save_cast_session(ddir, next, true)
             std.sync.Shared.with_mutex(cast_state, { mut st =>
                 if st.token == new_tok {
                     let keep_port = st.cast_port
@@ -2520,9 +2623,12 @@ pub fn exec_cast_control(
         }
     }
 
-    // Smart inline seeking: native <150ms Cast SEEK when inside buffered HLS window, instant `-ss` HLS rebase otherwise (even on live torrents!)
+    // Smart inline seeking: native <150ms Cast SEEK when inside Chromecast's actual seekable HLS window,
+    // instant `-ss` HLS rebase otherwise (or automatically as fallback if Chromecast rejects/clamps SEEK!).
     let effective_val_f = val_f
-    if action == "seek" && sess.active && !sess.hls_dir.is_empty() {
+    let seek_target_abs: f64 = 0.0
+    let is_hls_seek = action == "seek" && sess.active && !sess.hls_dir.is_empty()
+    if is_hls_seek {
         let raw_t = val_f ?? 0.0
         let target = if raw_t < 0.0 {
             0.0
@@ -2531,9 +2637,19 @@ pub fn exec_cast_control(
         } else {
             raw_t
         }
+        seek_target_abs = target
         let (_, buf_secs, ended) = torr.cast.inspect_m3u8(std.path.join(sess.hls_dir, "stream.m3u8"))
         let buf_end = sess.hls_base_secs + buf_secs
-        let in_window = target >= sess.hls_base_secs && (ended || target <= buf_end - 3.5)
+        let native_end = if ended {
+            buf_end
+        } else if sess.hls_live_seekable_end > 2.0 {
+            let live_abs = sess.hls_base_secs + sess.hls_live_seekable_end - 2.0
+            let disk_abs = buf_end - 4.0
+            if live_abs < disk_abs { live_abs } else { disk_abs }
+        } else {
+            buf_end - 6.0
+        }
+        let in_window = target >= sess.hls_base_secs && target <= native_end
         if !in_window && !sess.input_target.is_empty() {
             return exec_cast_rebase_seek(sess, target, ctx, handle, cast_state, want_cast_srv)
         }
@@ -2543,12 +2659,30 @@ pub fn exec_cast_control(
     let ddir = std.sync.Shared.with_mutex(handle.shared, { mut st => st.config.download_dir.clone() })
     match torr.cast.cast_remote_control(ip, port, action, effective_val_f, val_u) {
         .Some((ri, ms_opt)) => {
+            if is_hls_seek && !sess.input_target.is_empty() {
+                let expected_rel = effective_val_f ?? 0.0
+                let need_rebase = match ms_opt {
+                    .Some(ms) => {
+                        let diff = if ms.current_time >= expected_rel {
+                            ms.current_time - expected_rel
+                        } else {
+                            expected_rel - ms.current_time
+                        }
+                        ms.seek_rejected || (diff > 10.0 && ms.player_state != "BUFFERING")
+                    },
+                    .None => true,
+                }
+                if need_rebase {
+                    return exec_cast_rebase_seek(sess, seek_target_abs, ctx, handle, cast_state, want_cast_srv)
+                }
+            }
             sess.volume = ri.volume
             sess.muted = ri.muted
             if action == "stop" {
                 if sess.current_time > 5.0 {
                     torr.cast.save_resume_pos_pair(ddir, sess.source_key, sess.torrent_file_path, sess.current_time)
                 }
+                torr.cast.clear_cast_session(ddir)
                 torr.cast.cleanup_session_media(sess)
                 sess.active = false
                 sess.state = "IDLE"
@@ -2558,6 +2692,9 @@ pub fn exec_cast_control(
                 sess.subs_cleanup_dir = ""
             } else if ms_opt is .Some(ms) {
                 sess.state = ms.player_state
+                if ms.has_live_range {
+                    sess.hls_live_seekable_end = ms.live_seekable_end
+                }
                 let real_time = sess.hls_base_secs + ms.current_time
                 sess.current_time = if action == "seek" && ms.current_time <= 0.0 {
                     val_f ?? real_time
@@ -2568,9 +2705,11 @@ pub fn exec_cast_control(
                     sess.duration = ms.duration
                 }
                 sess.active_subtitle = ms.active_subtitle
+                sess.last_persist_time = sess.current_time
                 if sess.current_time > 5.0 {
                     torr.cast.save_resume_pos_pair(ddir, sess.source_key, sess.torrent_file_path, sess.current_time)
                 }
+                torr.cast.save_cast_session(ddir, sess, true)
             }
             let my_tok = sess.token.clone()
             std.sync.Shared.with_mutex(cast_state, { mut st =>
@@ -2588,6 +2727,101 @@ pub fn exec_cast_control(
         },
         .None => .Err("failed to reach Cast device at $ip:$port"),
     }
+}
+
+priv fn build_resume_cast_body(saved: torr.cast.SavedCastSession) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_byte('{')
+    if saved.source_kind == "torrent" && !saved.torrent_ih_hex.is_empty() {
+        out.push_str("\"torrent_id\":")
+        torr.sys.push_json_str(mut out, saved.torrent_ih_hex)
+        out.push_str(",\"file_index\":")
+        out.push_u64(saved.torrent_file_idx)
+    } else if !saved.file_path.is_empty() {
+        out.push_str("\"file_path\":")
+        torr.sys.push_json_str(mut out, saved.file_path)
+    }
+    out.push_str(",\"device\":")
+    torr.sys.push_json_str(mut out, saved.device_name)
+    out.push_str(",\"device_ip\":")
+    torr.sys.push_json_str(mut out, saved.device_ip)
+    out.push_str(",\"device_port\":")
+    out.push_u64(saved.device_port.to_u64())
+    if saved.current_time > 2.0 {
+        out.push_str(",\"start_secs\":")
+        out.push_str(torr.sys.format_f64_2(saved.current_time))
+    }
+    if saved.active_subtitle is .Some(sid) {
+        out.push_str(",\"subtitle_track\":")
+        out.push_u64(sid.to_u64())
+    }
+    if saved.paused {
+        out.push_str(",\"paused\":true")
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Background startup auto-resume for an active Cast session interrupted by a daemon restart/upgrade/crash.
+priv fn auto_resume_saved_cast(
+    download_dir: str,
+    ctx: ServerContext,
+    handle: torr.engine.EngineHandle,
+    cast_state: std.sync.Shared<std.sync.Mutex<torr.cast.CastSession>>,
+    want_local_http: std.sync.Shared<std.sync.Atomic<bool>>,
+    local_http_port: std.sync.Shared<std.sync.Atomic<u64>>,
+    want_cast_srv: std.sync.Shared<std.sync.Atomic<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, torr.sys.OsExt } {
+    let .Some(saved) = torr.cast.load_cast_session(download_dir) else { return }
+    if !saved.auto_resume || saved.device_ip.is_empty() { return }
+    let now_u = torr.sys.now_unix_secs()
+    // Only auto-resume sessions saved within the last 30 minutes so a reboot next morning does not wake the TV.
+    if saved.saved_at_unix > 0u64 && now_u > saved.saved_at_unix && (now_u - saved.saved_at_unix) > 1800u64 {
+        return
+    }
+
+    // Wait briefly for restored torrents (and metadata verification) to populate the reactor snapshot.
+    if saved.source_kind == "torrent" && !saved.torrent_ih_hex.is_empty() {
+        let ready = false
+        for _ in 0u64..80u64 {
+            if (stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) { return }
+            let found = std.sync.Shared.with_mutex(handle.shared, { mut st =>
+                match lookup_torrent(st.snapshot, saved.torrent_ih_hex) {
+                    .Some(idx) => !st.snapshot.torrents[idx].files.is_empty(),
+                    .None => false,
+                }
+            })
+            if found { ready = true; break }
+            std.time.sleep(std.time.millis(100i64))
+        }
+        if !ready {
+            // Fall back to completed file_path if the torrent was removed or finished outside active list
+            if saved.file_path.is_empty() || !(std.sys.Fs.exists(saved.file_path) ?? false) {
+                return
+            }
+            saved.source_kind = "file"
+        }
+    } else if saved.file_path.is_empty() || !(std.sys.Fs.exists(saved.file_path) ?? false) {
+        return
+    }
+
+    if (stop_flag.with { a => a.load(std.sync.Ordering.Acquire) }) { return }
+    // Ensure nothing else already started casting while we waited.
+    let already_active = std.sync.Shared.with_mutex(cast_state, { mut s => s.active || s.state == "PREPARING" })
+    if already_active { return }
+
+    // Probe the TV first so we NEVER hijack another app (YouTube, Netflix, Spotify).
+    let .Some(app_id) = torr.cast.cast_probe_receiver_app(saved.device_ip, saved.device_port) else {
+        return
+    }
+    let can_take = app_id.is_empty() || app_id == torr.cast.DEFAULT_APP_ID || app_id == "E8C28D3C"
+    if !can_take {
+        return
+    }
+
+    let body_s = build_resume_cast_body(saved)
+    let _ = exec_cast_play(body_s, ctx, handle, cast_state, want_local_http, local_http_port, want_cast_srv)
 }
 
 priv fn handle_cast_control(
@@ -2910,11 +3144,39 @@ pub fn run_daemon(config_path: str, config: torr.config.Config, loopback_only: b
                                 run_http_server(http_raw, unix_raw, sig_raw, ctx, c_tx, w_tx, wk, sh, cs, wlh, lhp, wcs, sf_top)
                             }
 
+                            // Seamless background Cast resume if daemon was restarted/upgraded/crashed while casting
+                            let cast_resume_task = fork {
+                                let ddir_r = config.download_dir.clone()
+                                let ctx_r = ctx.clone()
+                                let hd_r = torr.engine.EngineHandle.new(cmd_tx.share(), waiter_tx.share(), waker.share(), shared.share())
+                                let cs_r = cast_state.share()
+                                let wlh_r = want_local_http.share()
+                                let lhp_r = local_http_port.share()
+                                let wcs_r = want_cast_srv.share()
+                                let sf_r = stop_flag.share()
+                                defer torr.engine.EngineHandle.release(move hd_r)
+                                defer std.sync.Shared.release_mutex(move cs_r)
+                                defer std.sync.Shared.release_atomic(move wlh_r)
+                                defer std.sync.Shared.release_atomic(move lhp_r)
+                                defer std.sync.Shared.release_atomic(move wcs_r)
+                                defer std.sync.Shared.release_atomic(move sf_r)
+                                if !loopback_only {
+                                    auto_resume_saved_cast(ddir_r, ctx_r, hd_r, cs_r, wlh_r, lhp_r, wcs_r, sf_r)
+                                }
+                            }
+
                             torr.engine.run_reactor_loop(mut reactor, mut poll, crx, wrx, verify_tx, dnrx, disc_tx, shared, false)
 
                             stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
                             let final_cast = std.sync.Shared.with_mutex(cast_state, { mut s => s.clone() })
+                            if !loopback_only && final_cast.active {
+                                if final_cast.current_time > 5.0 {
+                                    torr.cast.save_resume_pos_pair(config.download_dir, final_cast.source_key, final_cast.torrent_file_path, final_cast.current_time)
+                                }
+                                torr.cast.save_cast_session(config.download_dir, final_cast, true)
+                            }
                             torr.cast.cleanup_session_media(final_cast)
+                            std.tasks.Task.join_ok(move cast_resume_task)
                             std.tasks.Task.join_ok(move http_task)
                             std.tasks.Task.join_ok(move cast_task)
                             verify_tx.close()
